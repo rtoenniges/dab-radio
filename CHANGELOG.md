@@ -21,6 +21,11 @@ All notable changes to the radio. The format follows
   afterwards
 - install.sh: A phone's audio goes to the radio instead of straight to the loudspeaker
 
+### Changed
+
+- install.sh: Bluetooth audio uses SBC both ways, to phones and headphones alike, which
+  keeps a phone's stream from breaking off
+
 ## [1.6.1] - 2026-11-20
 
 ### Changed
