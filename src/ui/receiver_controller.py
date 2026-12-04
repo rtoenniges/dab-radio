@@ -83,6 +83,7 @@ from dsp.signal_capture import CAPTURE_FRAMES
 from i18n import exception_text, format_date, join, tr, tr_plural
 from net.bluetooth import BluetoothManager, Device
 from net.bluetooth_media import VOLUME_MAX as PHONE_VOLUME_MAX
+from net.bluetooth_media import PhoneStream
 from net.mqtt import MqttBridge
 from net.ntrip import NtripCaster, RtcmRelay
 from net.radio_state import RadioStateModel
@@ -754,11 +755,15 @@ class ReceiverController(QObject):
         # selected service runs, which interrupts the phone while switching is on.
         self._phone_source: PhoneSource | None = None
         self._announcement_running = False
-        # The phone's volume (0 to PHONE_VOLUME_MAX) as last reported, kept while it
-        # sends no stream; one set while there was none, to set with its next stream;
-        # and whether the slider was the phone's at the last look.
+        # The phone's volume (0 to PHONE_VOLUME_MAX), kept while it sends no stream,
+        # and whether the radio set it last (else the phone's keys); one set at a time
+        # (`_send_phone_volume`), the value on its way; the stream seen last; and
+        # whether the slider was the phone's at the last look.
         self._phone_volume: int | None = None
-        self._phone_volume_pending: int | None = None
+        self._phone_volume_by_radio = False
+        self._phone_volume_sending = False
+        self._phone_volume_sent: int | None = None
+        self._phone_stream_path: str | None = None
         self._phone_volume_shown = False
         # When the radio set the phone's volume last (`PHONE_VOLUME_SETTLE_S`).
         self._phone_volume_set_at = float("-inf")
@@ -1654,17 +1659,11 @@ class ReceiverController(QObject):
         stream = None if state is None else state.stream
         before = self.volume_percent
         if stream is not None:
-            pending = self._phone_volume_pending
-            settling = time.monotonic() - self._phone_volume_set_at < PHONE_VOLUME_SETTLE_S
-            if pending is not None:
-                self._phone_volume_pending = None
-                if stream.volume != pending:
-                    self._bluetooth.set_phone_volume(stream.device, pending)
-                    self._phone_volume_set_at = time.monotonic()
-            elif stream.volume is not None and not settling:
-                self._phone_volume = stream.volume
+            self._follow_phone_volume(stream)
         elif state is None:
             self._phone_volume = None
+            self._phone_volume_by_radio = False
+            self._phone_stream_path = None
         shown = self._phone_volume_mode
         if shown != self._phone_volume_shown:
             self._phone_volume_shown = shown
@@ -1673,15 +1672,61 @@ class ReceiverController(QObject):
             self.volume_changed.emit()
         self.phone_changed.emit()
 
+    def _follow_phone_volume(self, stream: PhoneStream) -> None:
+        """What the phone's stream reports of the volume: its keys move the slider. Not
+        the answer to a set of the radio's (a phone with fewer steps answers with its
+        nearest, and while a finger drags the slider the answers lag behind), and not
+        the old value a new stream starts with after the radio set another: that one
+        gets the radio's."""
+        new_stream = stream.path != self._phone_stream_path
+        self._phone_stream_path = stream.path
+        reported = stream.volume
+        if reported is None or reported == self._phone_volume:
+            return
+        settling = time.monotonic() - self._phone_volume_set_at < PHONE_VOLUME_SETTLE_S
+        if self._phone_volume is not None and self._phone_volume_by_radio:
+            if new_stream:
+                self._send_phone_volume()
+                return
+            if settling or self._phone_volume_sending:
+                return
+        self._phone_volume = reported
+        self._phone_volume_by_radio = False
+
     def _set_phone_volume(self, volume: int) -> None:
-        """Sets the phone's volume on its stream; without one, with the next."""
+        """Sets the phone's volume (the slider); without a stream, with the next."""
         self._phone_volume = volume
+        self._phone_volume_by_radio = True
         self._phone_volume_set_at = time.monotonic()
+        self._send_phone_volume()
+        self.volume_changed.emit()
+
+    def _send_phone_volume(self) -> None:
+        """Sends the phone's volume to its stream, one set at a time: the newest goes
+        once the one on its way is answered (`_on_phone_volume_sent`)."""
+        if self._phone_volume_sending or self._phone_volume is None:
+            return
         state = self.phone_state
         bluetooth = self._bluetooth
-        if state is None or bluetooth is None or not bluetooth.set_phone_volume(state.path, volume):
-            self._phone_volume_pending = volume
-        self.volume_changed.emit()
+        if state is None or bluetooth is None or state.stream is None:
+            return
+        if state.stream.volume == self._phone_volume:
+            return
+        self._phone_volume_sending = True
+        self._phone_volume_sent = self._phone_volume
+        if not bluetooth.set_phone_volume(
+            state.path, self._phone_volume, self._on_phone_volume_sent
+        ):
+            self._phone_volume_sending = False
+
+    def _on_phone_volume_sent(self, reply: object) -> None:
+        self._phone_volume_sending = False
+        self._phone_volume_set_at = time.monotonic()
+        if not reply.ok:
+            # Mostly the phone not having asked to be told yet; BlueZ took the value.
+            logger.debug("Volume to the phone: %s %s", reply.error, reply.message)
+        if self._phone_volume != self._phone_volume_sent:
+            self._send_phone_volume()
 
     def _on_phone_took_over(self) -> None:
         """The phone started to play by itself: the latest wish counts, a recording

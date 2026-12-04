@@ -344,3 +344,42 @@ def test_an_announcement_shows_the_stations_volume(radio, bus, fake_workers):
     radio._announcement_running = True
     radio._update_phone_interruptions()
     assert radio.volume_percent == 30
+
+
+def test_one_volume_set_at_a_time_and_the_newest_after_it(radio, bus, monkeypatch):
+    """Dragged, the slider sets many values; BlueZ refuses most of a fast row (the phone
+    has not asked anew to be told), so they go one at a time, the newest last."""
+    monkeypatch.setattr(receiver_controller, "PHONE_VOLUME_SETTLE_S", 0.0)
+    bus._set(PHONE_PLAYER, MEDIA_PLAYER, "Status", "playing")
+    bus.add_phone_stream(state="active", volume=64)
+    bus.holding = True
+    for percent in (20, 25, 30):
+        radio.set_volume_percent(percent)
+    assert _volume_sets(bus) == [25]  # 20 % of 127, on its way
+    bus.release()
+    assert _volume_sets(bus) == [25, 38] and radio.volume_percent == 30
+    assert _stream_volume(bus) == 38
+
+
+def test_a_new_stream_with_the_old_volume_gets_the_radios(radio, bus, monkeypatch):
+    """The phone starts anew (paused and played): BlueZ's new stream may bring the volume
+    from before the radio's set; the slider stays, and the stream gets the radio's."""
+    monkeypatch.setattr(receiver_controller, "PHONE_VOLUME_SETTLE_S", 0.0)
+    bus._set(PHONE_PLAYER, MEDIA_PLAYER, "Status", "playing")
+    bus.add_phone_stream(state="active", volume=10)
+    radio.set_volume_percent(50)
+    assert _volume_sets(bus) == [64]
+    bus.end_phone_stream()
+    bus.add_phone_stream(state="pending", volume=10)
+    assert radio.volume_percent == 50 and _volume_sets(bus) == [64, 64]
+
+    # The phone's keys after that: the slider follows them again.
+    bus._set(_stream_path(bus), MEDIA_TRANSPORT, "Volume", 20)
+    assert radio.volume_percent == 16
+    bus.end_phone_stream()
+    bus.add_phone_stream(state="pending", volume=30)  # changed on the phone meanwhile
+    assert radio.volume_percent == 24 and _volume_sets(bus) == [64, 64]
+
+
+def _stream_volume(bus: FakeBus) -> int:
+    return bus.objects[_stream_path(bus)][MEDIA_TRANSPORT]["Volume"]

@@ -105,8 +105,11 @@ INPUT_MAX_QUEUED_SECONDS = 0.4
 # What the input is read as; the system converts whatever the phone sends.
 INPUT_SAMPLE_RATE = 48_000
 INPUT_CHANNELS = 2
-# The buffer of the input itself; it is read at every refill and as data arrive.
+# The buffer of the input itself; it is read at every refill and as data arrive, at
+# most so many reads at a time, each what the input says it has, else a chunk of this.
 INPUT_BUFFER_SECONDS = 0.2
+INPUT_READS = 8
+INPUT_READ_CHUNK = 16_384
 # The input appears only once the phone sends and goes again when it has stopped for a
 # while: until it is there it is looked for every so many refills (0.2 s).
 INPUT_SEARCH_FLUSHES = 10
@@ -568,11 +571,23 @@ class AudioPlayer(QObject):
         logger.info("Reading %s", device.description())
 
     def _read_input(self) -> None:
-        """Takes what the input has, whole frames only (the rest waits for the next)."""
+        """Takes what the input has, whole frames only (the rest waits for the next).
+
+        In sizes asked for: Qt opens the device of an input unbuffered, and `readAll`
+        on such a device reads in chunks of the size of its buffer, none, so it always
+        came back empty, while the audio piled up in the sound server."""
         reading = self._input_device
-        if reading is None:
+        source = self._input
+        if reading is None or source is None:
             return
-        data = self._input_rest + bytes(reading.readAll())
+        chunks = [self._input_rest]
+        for _ in range(INPUT_READS):
+            available = source.bytesAvailable()
+            chunk = bytes(reading.read(available if available > 0 else INPUT_READ_CHUNK))
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
         if not data:
             return
         frame = 2 * INPUT_CHANNELS

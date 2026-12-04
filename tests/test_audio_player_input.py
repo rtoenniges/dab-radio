@@ -64,14 +64,21 @@ class _Device:
 
 
 class _Reading:
-    """What `QAudioSource.start` returns: the bytes the input has gathered."""
+    """What `QAudioSource.start` returns: the bytes the input has gathered, unbuffered as
+    Qt opens it, so that `readAll` gives nothing (it reads in chunks of the size of the
+    buffer, none) and only `read` with a size takes the audio."""
 
     def __init__(self) -> None:
         self.data = b""
         self.readyRead = _Connectable()
+        self.reads: list[int] = []
 
     def readAll(self) -> bytes:
-        data, self.data = self.data, b""
+        return b""
+
+    def read(self, size: int) -> bytes:
+        self.reads.append(size)
+        data, self.data = self.data[:size], self.data[size:]
         return data
 
 
@@ -103,6 +110,9 @@ class _FakeSource:
 
     def error(self) -> QAudio.Error:
         return self.failure
+
+    def bytesAvailable(self) -> int:
+        return len(self.reading.data)
 
     def send(self, seconds: float, value: int = 1000) -> None:
         """The phone sent this much audio."""

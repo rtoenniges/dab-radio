@@ -941,14 +941,24 @@ class BluetoothManager(QObject):
         self._bus.call(player.path, MEDIA_PLAYER, command, [], self._on_phone_done)
         return True
 
-    def set_phone_volume(self, device: str, volume: int) -> bool:
+    def set_phone_volume(
+        self, device: str, volume: int, done: Callable[[Reply], None] | None = None
+    ) -> bool:
         """Sets the phone's volume on its stream, 0 to VOLUME_MAX (AVRCP absolute
-        volume); False while it sends none."""
+        volume); False while it sends none. `done` gets the reply.
+
+        BlueZ takes the value for the stream (PipeWire applies it) and then tells the
+        phone, which works only while the phone has asked to be told (an AVRCP
+        notification, asked for anew after each one): until then BlueZ answers
+        "No such file or directory (-2)", and many sets in a row, as from a slider
+        dragged, mostly end so."""
         stream = self.phone_stream(device)
         if stream is None:
             return False
         value = self._bus.uint16(max(0, min(VOLUME_MAX, int(volume))))
-        self._bus.set_property(stream.path, MEDIA_TRANSPORT, "Volume", value, self._on_phone_done)
+        self._bus.set_property(
+            stream.path, MEDIA_TRANSPORT, "Volume", value, done or self._on_phone_done
+        )
         return True
 
     def _on_phone_done(self, reply: Reply) -> None:
