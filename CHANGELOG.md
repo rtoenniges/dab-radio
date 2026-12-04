@@ -7,6 +7,11 @@ All notable changes to the radio. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- install.sh: Phones no longer connect to the radio as to a hands-free kit, which
+  showed a rough battery level for them and could send their calls to the radio
+
 ## [1.7.1] - 2026-12-04
 
 ### Fixed

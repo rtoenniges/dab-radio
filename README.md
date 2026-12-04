@@ -180,7 +180,8 @@ emergency warning pauses the phone, which plays on afterwards.
 Bluetooth audio uses SBC in both directions, for phones and headphones alike: with
 aptX HD or Opus some phones break the stream off after a moment, and PipeWire keeps one
 list of codecs for both. Phones send no cover art over Bluetooth, so the radio shows the
-phone's symbol instead, and browsing the phone's music stays on the phone.
+phone's symbol instead, and browsing the phone's music stays on the phone. The radio
+takes no calls: it offers phones no hands-free connection, so calls stay on the phone.
 
 ### Troubleshooting
 
