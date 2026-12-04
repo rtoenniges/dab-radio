@@ -5,7 +5,10 @@ paired ones.
 A tap on a device opens a sheet that offers to forget it and besides: for a device not
 paired (just found, or kept by BlueZ without a pairing) to pair and connect it
 (headphones pair without a code, see `net.bluetooth`), for a paired one to connect it,
-for the one connected to disconnect it. Where the radio plays to is chosen under
+for the one connected to disconnect it. "Visible to phones" lets phones find the radio
+for a few minutes and pair from their side; the question whether to (with the number
+to compare) comes up over the whole window (`ui.touch.pairing_view`), wherever the radio
+is by then. Where the radio plays to is chosen under
 "Audio" (`ui.touch.settings_page`): with "Automatic" the headphones connected last.
 "Connect" goes through the controller where it decides which device plays
 (`ReceiverController.connect_bluetooth`): the adapter carries the audio to one device
@@ -16,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QHideEvent, QMouseEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QHBoxLayout,
@@ -40,6 +43,8 @@ ROW_HEIGHT = 64
 KIND_ICON = 28
 REFRESH_ICON = QSize(32, 32)
 CHECK_MARK = "✓"
+# How often the time the radio stays visible counts down.
+VISIBLE_TICK_MS = 1000
 
 _UNAVAILABLE = tr_noop(
     "Bluetooth devices can only be paired here on the Raspberry Pi: it needs BlueZ on the "
@@ -52,6 +57,8 @@ _NO_SERVICE = tr_noop("The Bluetooth service (bluetoothd) is not running.")
 _NO_ADAPTER = tr_noop("No Bluetooth adapter found.")
 _OFF = tr_noop("Bluetooth is off.")
 _NO_DEVICES = tr_noop("No devices found.")
+_VISIBLE = tr_noop("Visible as “{name}” · {time} left · pair on the phone")
+_VISIBLE_FOR_GOOD = tr_noop("Visible as “{name}” · pair on the phone")
 _KIND_SYMBOLS = {HEADPHONES: "headphones", SPEAKER: "loudspeaker", PHONE: "phone"}
 
 
@@ -219,9 +226,17 @@ class BluetoothView(QWidget):
         self._scan = QPushButton()
         self._scan.setIconSize(REFRESH_ICON)
         self._scan.clicked.connect(self._on_scan_clicked)
+        # Lit while the radio is visible; a tap again ends it early.
+        self.visible_button = QPushButton(tr("Visible to phones"))
+        self.visible_button.setIconSize(REFRESH_ICON)
+        self.visible_button.clicked.connect(self._on_visible_clicked)
+        self._countdown = QTimer(self)
+        self._countdown.setInterval(VISIBLE_TICK_MS)
+        self._countdown.timeout.connect(self._show_message)
         buttons = QHBoxLayout()
         buttons.setSpacing(12)
         buttons.addWidget(self._scan)
+        buttons.addWidget(self.visible_button)
         buttons.addStretch()
 
         self._content = set_role(QWidget(), "transparent")
@@ -284,6 +299,8 @@ class BluetoothView(QWidget):
         self._scan.setEnabled(
             ready and bluetooth.powered and not busy and not bluetooth.discovering
         )
+        self.visible_button.setEnabled(ready and bluetooth.powered)
+        self._show_visible()
         self._list_panel.setEnabled(not busy)
         self._show_connection()
 
@@ -333,6 +350,22 @@ class BluetoothView(QWidget):
         self._battery.setText(battery_text(device))
         self._battery.setVisible(connected and bool(self._battery.text()))
 
+    def _show_visible(self) -> None:
+        """The button "Visible to phones", lit while the radio is, and the countdown in
+        the message while it is."""
+        bluetooth = self._bluetooth
+        visible = bluetooth.visible and bluetooth.powered
+        role = "accent" if visible else ""
+        if (self.visible_button.property("role") or "") != role:
+            set_role(self.visible_button, role)
+            repolish(self.visible_button)
+        colour = self._theme.color("on_accent" if visible else "text")
+        self.visible_button.setIcon(symbol_icon("phone", colour, REFRESH_ICON))
+        if not visible:
+            self._countdown.stop()
+        elif not self._countdown.isActive():
+            self._countdown.start()
+
     def _fill_list(self, entries: list[DeviceEntry]) -> None:
         for row in self._rows:
             self._list_layout.removeWidget(row)
@@ -351,6 +384,14 @@ class BluetoothView(QWidget):
             text, role = self._error, "error"
         elif bluetooth.discovering:
             text, role = tr(_SEARCHING), "small"
+        elif bluetooth.visible and bluetooth.powered:
+            left = bluetooth.visible_seconds_left
+            name = bluetooth.visible_name
+            if left is None:
+                text = tr(_VISIBLE_FOR_GOOD).format(name=name)
+            else:
+                text = tr(_VISIBLE).format(name=name, time=f"{left // 60}:{left % 60:02d}")
+            role = "small"
         elif bluetooth.available and bluetooth.powered:
             text, role = tr(_HINT), "small"
         else:
@@ -377,6 +418,10 @@ class BluetoothView(QWidget):
     def _on_scan_clicked(self) -> None:
         self._clear_error()
         self._bluetooth.scan()
+
+    def _on_visible_clicked(self) -> None:
+        self._clear_error()
+        self._bluetooth.set_visible(not self._bluetooth.visible)
 
     def _on_row_tapped(self, entry: DeviceEntry) -> None:
         bluetooth = self._bluetooth

@@ -49,8 +49,10 @@
 #   3. the udev rules (touch rotation, backlight) and polkit rules (NetworkManager,
 #      UDisks2) from pi/, and a modprobe file that keeps the kernel's DVB driver off
 #      the RTL-SDR stick, unless one is there already.
-#   4. Bluetooth: Experimental = true in /etc/bluetooth/main.conf, for the battery of
-#      headphones, and WirePlumber's Bluetooth side only in the radio's account
+#   4. Bluetooth: in /etc/bluetooth/main.conf Experimental = true, for the battery of
+#      headphones, and the class of a loudspeaker, so that phones list the radio among
+#      the audio devices when it is visible to pair with; WirePlumber's Bluetooth side
+#      only in the radio's account
 #      (pi/50-dab-radio-no-bluetooth.conf for every account, pi/50-dab-radio-bluetooth.conf
 #      in the radio's home, which turns it on again there, without seat monitoring, so
 #      that connected headphones keep their sound when the unit restarts).
@@ -1043,28 +1045,44 @@ EOF
 }
 
 # --- 4. Bluetooth --------------------------------------------------------------------
+# bluez_general KEY VALUE: KEY = VALUE under [General] in $conf, in place of the
+# line of KEY where there is one, commented out or not; bluez_changed counts it.
+bluez_general() {
+    if grep -Eq "^[[:space:]]*$1[[:space:]]*=[[:space:]]*$2[[:space:]]*\$" "$conf"; then
+        say "$conf has $1 = $2"
+        return
+    fi
+    bluez_changed=$((bluez_changed + 1))
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "would set $1 = $2 in $conf and restart bluetooth"
+        return
+    fi
+    if grep -Eq "^[[:space:]]*#?[[:space:]]*$1[[:space:]]*=" "$conf"; then
+        sed -i -E "s/^[[:space:]]*#?[[:space:]]*$1[[:space:]]*=.*/$1 = $2/" "$conf"
+    elif grep -q '^\[General\]' "$conf"; then
+        sed -i "/^\[General\]/a $1 = $2" "$conf"
+    else
+        printf '\n[General]\n%s = %s\n' "$1" "$2" >> "$conf"
+    fi
+    say "$conf: $1 = $2 set"
+}
+
 step_bluetooth() {
     step_begin Bluetooth
     conf=/etc/bluetooth/main.conf
     if [ ! -f "$conf" ]; then
-        say "$conf missing; Experimental not set"
+        say "$conf missing; Experimental and Class not set"
         note "no $conf, so no battery levels of headphones" warn
-    elif grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true' "$conf"; then
-        say "$conf has Experimental = true"
-    elif [ "$DRY_RUN" -eq 1 ]; then
-        say "would set Experimental = true in $conf and restart bluetooth"
-        changes=$((changes + 1))
     else
-        if grep -Eq '^[[:space:]]*#?[[:space:]]*Experimental[[:space:]]*=' "$conf"; then
-            sed -i -E 's/^[[:space:]]*#?[[:space:]]*Experimental[[:space:]]*=.*/Experimental = true/' "$conf"
-        elif grep -q '^\[General\]' "$conf"; then
-            sed -i '/^\[General\]/a Experimental = true' "$conf"
-        else
-            printf '\n[General]\nExperimental = true\n' >> "$conf"
-        fi
-        say "$conf: Experimental = true set"
-        changes=$((changes + 1))
-        if systemctl is-active -q bluetooth; then
+        bluez_changed=0
+        bluez_general Experimental true
+        # Major class audio/video, minor loudspeaker (BlueZ takes only these bits and
+        # adds the services itself): unset, the radio is a device of no class, which
+        # a phone may leave out of the list of devices to pair with.
+        bluez_general Class 0x000414
+        changes=$((changes + bluez_changed))
+        if [ "$bluez_changed" -gt 0 ] && [ "$DRY_RUN" -eq 0 ] \
+            && systemctl is-active -q bluetooth; then
             systemctl restart bluetooth
             say "bluetooth restarted"
             note "bluetoothd restarted"

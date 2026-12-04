@@ -19,12 +19,19 @@ All notable changes to the radio. The format follows
   radio page or the phone disconnecting gives the station back
 - Touch UI: Announcements and emergency warnings pause the phone, which plays on
   afterwards
+- Touch UI: Phones pair from their side: **Visible to phones** under Settings ›
+  Bluetooth makes the radio visible for three minutes, as “DAB+ Radio”
+- Touch UI: A phone pairing asks over every page, with the number to compare on phone
+  and radio
 - install.sh: A phone's audio goes to the radio instead of straight to the loudspeaker
+- install.sh: The radio's Bluetooth adapter has the class of a loudspeaker, so that
+  phones list it among the audio devices
 
 ### Changed
 
 - install.sh: Bluetooth audio uses SBC both ways, to phones and headphones alike, which
   keeps a phone's stream from breaking off
+- Touch UI: Pairing a phone from the radio asks to compare its number as well
 
 ## [1.6.1] - 2026-11-20
 

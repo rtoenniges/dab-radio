@@ -152,6 +152,11 @@ class Bus(QObject):
         Python int goes out as `i`, and BlueZ refuses a property of another type."""
         return value
 
+    @staticmethod
+    def uint32(value: int) -> object:
+        """`value` typed as an unsigned 32-bit integer (`u`), likewise."""
+        return value
+
 
 class QtBus(Bus):
     """The system bus through QtDBus, for the objects of `service`. Replies and signals
@@ -215,6 +220,10 @@ class QtBus(Bus):
     @staticmethod
     def uint16(value: int) -> object:
         return QDBusArgument(value, QMetaType.Type.UShort.value)
+
+    @staticmethod
+    def uint32(value: int) -> object:
+        return QDBusArgument(value, QMetaType.Type.UInt.value)
 
     def call(self, path: str, interface: str, method: str, arguments: list, done: Done) -> None:
         if self._bus is None:

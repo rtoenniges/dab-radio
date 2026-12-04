@@ -158,10 +158,14 @@ The Touch UI also runs in a 1280 × 720 window on a PC:
 A phone, Android or iPhone, plays to the radio as to any Bluetooth loudspeaker, through
 the radio's volume, equalizer and output. To pair it:
 
-1. Open the Bluetooth settings on the phone and leave them open; only then can the radio
-   find it.
-2. On the radio, under **Settings › Bluetooth**, search, tap the phone, tap **Pair** and
-   confirm on the phone.
+1. On the radio, under **Settings › Bluetooth**, tap **Visible to phones**. For three
+   minutes phones find the radio as “DAB+ Radio”.
+2. On the phone, choose “DAB+ Radio” in its Bluetooth settings. Phone and radio show
+   the same number: tap **Pair** on both.
+
+Pairing from the radio works as well: leave the Bluetooth settings of the phone open,
+search on the radio, tap the phone, then **Pair**, and compare the number in the same
+way. Otherwise the radio stays invisible, and only devices it knows can connect.
 
 From then on the phone connects by itself when it is near. Once it plays, the radio page
 shows it in place of the station: its name, title, artist, album and how far the track
@@ -185,6 +189,7 @@ phone's symbol instead, and browsing the phone's music stays on the phone.
 | No touch input after booting | The touch controller sometimes fails to respond at boot, mostly after a warm start. The unit rebinds the driver (`pi/rebind-touch.sh`); if the touch stays dead, unplug the power instead of rebooting. |
 | Dimming the screen has no effect | The udev rule for the backlight is missing. Run the install script again. |
 | Bluetooth headphones connect but stay silent | PipeWire's Bluetooth plugin or the WirePlumber settings are missing. Run the install script again. |
+| A phone does not list the radio | Tap **Visible to phones** under Settings › Bluetooth first; the radio is visible for three minutes. If it still does not appear, run the install script again, which gives the radio the Bluetooth class of a loudspeaker. |
 | A phone plays, but the radio stays silent or the phone is heard beside the station | The settings for PipeWire and WirePlumber are missing or not yet in effect. Run the install script again and reboot. |
 | Bluetooth headphones sound tinny | Another device holds the Pi's only A2DP stream, so they fall back to the hands-free profile. Choose them under Settings › Audio › Output. |
 | The RSPduo is not found | The SDRplay API service must be running, and only API 3.15 is accepted. |

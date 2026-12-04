@@ -26,6 +26,8 @@ JBL = f"{HCI0}/dev_B8_F6_53_04_05_06"
 BOSE = f"{HCI0}/dev_2C_41_A1_07_08_09"
 PHONE = f"{HCI0}/dev_A0_B1_C2_0A_0B_0C"
 UNNAMED = f"{HCI0}/dev_00_11_22_33_44_55"
+# A phone the radio does not know yet, pairing from its side (`add_device`).
+IPHONE = f"{HCI0}/dev_5C_F9_38_0D_0E_0F"
 SONY_TRANSPORT = f"{SONY}/sep1/fd0"
 PHONE_PLAYER = f"{PHONE}/player0"
 # The tracks the phone's player goes through with Next (and back with Previous).
@@ -307,6 +309,14 @@ class FakeBus(Bus):
         }
         self.interfaces_added.emit(path, deepcopy(self.objects[path]))
         return path
+
+    def add_device(
+        self, path: str = IPHONE, name: str = "iPhone", icon: str = "phone", uuids=PHONE_UUIDS
+    ) -> None:
+        """A device BlueZ did not know appears, as one does that connects to pair."""
+        address = path.rsplit("dev_", 1)[1].replace("_", ":")
+        self.objects[path] = {DEVICE: _device(address, name, icon, uuids=uuids)}
+        self.interfaces_added.emit(path, deepcopy(self.objects[path]))
 
     def end_phone_stream(self, device: str = PHONE) -> None:
         for path in [p for p, i in self.objects.items() if _phone_stream_of(i, device)]:

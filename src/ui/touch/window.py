@@ -35,6 +35,7 @@ from ui.touch.backlight import Backlight, Level, ScreenDimmer
 from ui.touch.glow import GlowingSymbol
 from ui.touch.icons import badged_pixmap, symbol_icon, symbol_pixmap
 from ui.touch.notification_view import NotificationDialog
+from ui.touch.pairing_view import PairingDialog
 from ui.touch.radio_page import RadioPage
 from ui.touch.services_page import ServicesPage
 from ui.touch.settings_page import SettingsPage
@@ -317,10 +318,16 @@ class TouchWindow(QMainWindow):
         # wakes the screen, at night as much as by day.
         self._notification_dialog = NotificationDialog(self, controller.notifications)
         controller.notifications.posted.connect(lambda _notification: self._screen.touched())
+        # A device asking to pair, over everything but an emergency warning; it wakes the
+        # screen likewise.
+        bluetooth = self._settings_page.bluetooth
+        self._pairing_dialog = PairingDialog(self, bluetooth)
+        bluetooth.pairing_changed.connect(self._on_pairing_changed)
         # The emergency warning playing over everything, notifications included; one
         # coming wakes the screen likewise.
         self._alert_dialog = AlertDialog(self, controller)
         controller.notifications.changed.connect(self._alert_dialog.keep_on_top)
+        bluetooth.pairing_changed.connect(self._alert_dialog.keep_on_top)
         controller.alert_changed.connect(self._on_alert_changed)
         # Whether the ensemble received has had the time to tell that it takes part in
         # the emergency warnings (`_show_ews`).
@@ -549,6 +556,10 @@ class TouchWindow(QMainWindow):
             bluetooth.powered,
             bluetooth.powered and bluetooth.connected_device is not None,
         )
+
+    def _on_pairing_changed(self) -> None:
+        if self._settings_page.bluetooth.pairing_request is not None:
+            self._screen.touched()
 
     def _on_alert_changed(self, playback: object) -> None:
         if playback is not None:

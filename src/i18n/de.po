@@ -7500,6 +7500,16 @@ msgstr "Keine Geräte gefunden."
 
 #: src/ui/touch/bluetooth_view.py
 #, python-brace-format
+msgid "Visible as “{name}” · {time} left · pair on the phone"
+msgstr "Sichtbar als „{name}“ · noch {time} · auf dem Smartphone koppeln"
+
+#: src/ui/touch/bluetooth_view.py
+#, python-brace-format
+msgid "Visible as “{name}” · pair on the phone"
+msgstr "Sichtbar als „{name}“ · auf dem Smartphone koppeln"
+
+#: src/ui/touch/bluetooth_view.py
+#, python-brace-format
 msgid "Connected, battery {percent} %"
 msgstr "Verbunden, Akku {percent} %"
 
@@ -7530,6 +7540,10 @@ msgid "Devices"
 msgstr "Geräte"
 
 #: src/ui/touch/bluetooth_view.py
+msgid "Visible to phones"
+msgstr "Sichtbar für Smartphones"
+
+#: src/ui/touch/bluetooth_view.py
 msgid "Bluetooth off"
 msgstr "Bluetooth aus"
 
@@ -7554,7 +7568,7 @@ msgstr "Verbinden"
 msgid "Not paired"
 msgstr "Nicht gekoppelt"
 
-#: src/ui/touch/bluetooth_view.py
+#: src/ui/touch/bluetooth_view.py src/ui/touch/pairing_view.py
 msgid "Pair"
 msgstr "Koppeln"
 
@@ -8649,6 +8663,28 @@ msgstr "Bereich {low} bis {high}{unit}"
 #: src/ui/touch/pages.py
 msgid "Switch on"
 msgstr "Einschalten"
+
+#. says no to a device asking to pair with the radio.
+#: src/ui/touch/pairing_view.py
+msgid "Refuse"
+msgstr "Ablehnen"
+
+#: src/ui/touch/pairing_view.py
+#, python-brace-format
+msgid "Pair with “{name}”?"
+msgstr "Koppeln mit „{name}“?"
+
+#: src/ui/touch/pairing_view.py
+msgid "Does the phone show the same number? Then tap “Pair” there and here."
+msgstr ""
+"Steht auf dem Smartphone dieselbe Zahl? Dann dort und hier „Koppeln“ "
+"tippen."
+
+#: src/ui/touch/pairing_view.py
+msgid "It shows no number to compare. Pair only with a device you know."
+msgstr ""
+"Es zeigt keine Zahl zum Vergleichen. Nur mit einem bekannten Gerät "
+"koppeln."
 
 #: src/ui/touch/phone_view.py
 msgid "Paused"

@@ -15,16 +15,22 @@ waits for the bus: every call is asynchronous, and BlueZ reports every change th
 signals, so there is no polling.
 
 Pairing goes through an agent the radio offers BlueZ (`BluetoothAgent`, capability
-NoInputNoOutput), made the default one at the start. Without any agent BlueZ switches
-the adapter's bondable mode off, and the kernel then pairs without bonding: the key is
-not kept, and a device once disconnected cannot connect again, only be paired anew
-(`Paired: yes, Bonded: no`). Headphones pair "Just Works", which the kernel accepts by
-itself for such an agent; where BlueZ does ask (a confirmation, an authorization, the
-PIN of an old headset, a service of a device not trusted), the agent says yes only for
-the device the surface is pairing and refuses everyone else. The adapter stays as
-BlueZ sets it: not discoverable, so that no other device lists it, and taking
-connections only from devices it knows. A paired device is marked trusted, so that
-BlueZ lets it use its services without asking the agent.
+DisplayYesNo), made the default one at the start. Without any agent BlueZ switches the
+adapter's bondable mode off, and the kernel then pairs without bonding: the key is not
+kept, and a device once disconnected cannot connect again, only be paired anew
+(`Paired: yes, Bonded: no`). Headphones have neither keys nor a display and pair "Just
+Works", which the kernel and BlueZ accept by themselves as the radio pairs them. A phone
+pairing compares a number both sides show (numeric comparison, safe against someone
+listening in), and the agent puts that question to the user (`pairing_request`,
+answered with `accept_pairing` or `refuse_pairing`): for the device the surface is
+pairing, and, while the radio is visible, for one pairing from its side. Visible the
+radio is only on a tap (`set_visible`), for `VISIBLE_SECONDS`, under the name
+`RADIO_NAME` where the adapter has none of its own; otherwise no other device lists it,
+and it takes connections only from devices it knows. Where BlueZ asks otherwise (an
+authorization, the PIN of an old headset, a service of a device not trusted), the agent
+says yes only for the device the surface is pairing or the user has just let pair, and
+refuses everyone else. A paired device is marked trusted, so that BlueZ lets it use its
+services without asking the agent.
 
 The adapter carries the audio (A2DP) to one device at a time: BlueZ lets each of its
 local stream endpoints serve one stream, also one at rest, and PipeWire registers one
@@ -49,6 +55,7 @@ system, where headphones are an output like any other.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -101,9 +108,10 @@ AGENT = "org.bluez.Agent1"
 AGENT_MANAGER_PATH = "/org/bluez"
 # Where the radio offers its agent on the bus.
 AGENT_PATH = "/org/dabradio/bluetooth/agent"
-# Headphones and loudspeakers have neither keys nor a display, and neither has the radio
-# for pairing: they pair "Just Works".
-AGENT_CAPABILITY = "NoInputNoOutput"
+# The radio has a display and a yes and a no for pairing: a phone pairing compares a
+# number both show (numeric comparison). Headphones and loudspeakers, which have neither,
+# pair "Just Works" all the same.
+AGENT_CAPABILITY = "DisplayYesNo"
 # What an old headset (before Secure Simple Pairing, Bluetooth 2.1) takes as its PIN.
 LEGACY_PIN = "0000"
 
@@ -111,6 +119,14 @@ LEGACY_PIN = "0000"
 # device ends it (`BluetoothManager.stop_scan`). Discovery takes radio time from a
 # device playing, so it is not left running.
 DISCOVERY_SECONDS = 12
+# How long a tap on "Visible to phones" lets phones find the radio and pair with it.
+VISIBLE_SECONDS = 180
+# The name phones list the radio under, where the adapter's is the system's (the host
+# name).
+RADIO_NAME = "DAB+ Radio"
+# How long a device the user has let pair may use its services before it is trusted:
+# BlueZ asks for each of a device not trusted, and the phone connects them right away.
+WELCOME_SECONDS = 60
 # Only classic Bluetooth (BR/EDR): A2DP headphones and loudspeakers are such, and a
 # discovery over Low Energy too would list every beacon and tracker around.
 DISCOVERY_TRANSPORT = "bredr"
@@ -359,18 +375,32 @@ def error_text(reply: Reply) -> str:
     return tr("BlueZ reports: {detail}").format(detail=detail or reply.error)
 
 
-AgentAnswer = Callable[[str, list], list]
+@dataclass(frozen=True)
+class PairingRequest:
+    """A device asking to pair, waiting for the user's yes or no."""
+
+    device: str  # its path
+    name: str
+    # The number both sides show (six digits), None where there is none to compare
+    # (a device without a display pairing of its own accord).
+    passkey: int | None = None
+
+
+# What the agent answers a call: the method, its plain arguments and the call itself;
+# the return values, None where the answer goes out later, or `Rejected`.
+AgentAnswer = Callable[[str, list, object], list | None]
 
 
 @pyqtClassInfo("D-Bus Interface", AGENT)
 class BluetoothAgent(QObject):
     """The methods of `org.bluez.Agent1` the radio offers BlueZ (`BluetoothManager`
-    registers it). Each call goes to `answer` with its method name and plain arguments
-    and is replied to with the values it returns or, where it raises `Rejected`, with
-    that error. Qt delivers the calls in this object's thread and finds a slot by its
-    name and D-Bus signature ("uint" is `u`, "ushort" `q`, a final `QDBusMessage` is the
-    call); the reply goes out from here (`setDelayedReply`), since a refusal has to be a
-    D-Bus error."""
+    registers it). Each call goes to `answer` with its method name, plain arguments and
+    the call, and is replied to with the values it returns or, where it raises
+    `Rejected`, with that error; where it returns None, `answer` replies later itself
+    (the user is asked). Qt delivers the calls in this object's thread and finds a slot
+    by its name and D-Bus signature ("uint" is `u`, "ushort" `q`, a final `QDBusMessage`
+    is the call); the reply goes out from here (`setDelayedReply`), since a refusal has
+    to be a D-Bus error."""
 
     def __init__(self, bus: Bus, answer: AgentAnswer, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -379,12 +409,15 @@ class BluetoothAgent(QObject):
 
     def _reply(self, message: QDBusMessage, method: str, *arguments: object) -> None:
         message.setDelayedReply(True)
+        # A copy of its own: the one Qt hands the slot is gone once the slot returns.
+        call = QDBusMessage(message)
         try:
-            values = self._answer(method, [plain(argument) for argument in arguments])
+            values = self._answer(method, [plain(argument) for argument in arguments], call)
         except Rejected as refusal:
-            self._bus.refuse(message, refusal.error, refusal.text)
+            self._bus.refuse(call, refusal.error, refusal.text)
         else:
-            self._bus.reply(message, values)
+            if values is not None:
+                self._bus.reply(call, values)
 
     @pyqtSlot(QDBusMessage)
     def Release(self, message: QDBusMessage) -> None:
@@ -436,7 +469,8 @@ class BluetoothManager(QObject):
     (`BluetoothAgent`, answered by `answer_agent`); from then on its signals keep the
     state current. `activity` tells what an action in progress does (pairing,
     connecting), `changed` follows every change, `failed` what went wrong,
-    `device_connected` a device that has just connected.
+    `device_connected` a device that has just connected, `pairing_changed` a device
+    asking to pair or no longer (`pairing_request`).
     """
 
     changed = pyqtSignal()
@@ -444,6 +478,8 @@ class BluetoothManager(QObject):
     device_connected = pyqtSignal(str)  # the path of the device
     # A player or the stream of a phone changed (`players`, `phone_streams`).
     media_changed = pyqtSignal()
+    # A device asks the user to pair, or no longer (`pairing_request`).
+    pairing_changed = pyqtSignal()
 
     def __init__(self, parent: QObject | None = None, bus: Bus | None = None) -> None:
         super().__init__(parent)
@@ -452,6 +488,13 @@ class BluetoothManager(QObject):
         self.service_present = False  # bluetoothd answered on the bus
         self.powered = False
         self.discovering = False
+        # Visible to devices looking for one to pair with (the adapter discoverable),
+        # until when, and the adapter's names: its own (alias) and the system's.
+        self.visible = False
+        self._visible_timeout = 0
+        self._visible_until: float | None = None
+        self.adapter_alias = ""
+        self.adapter_name = ""
         self.devices: dict[str, Device] = {}  # by path
         self.activity = ""  # e.g. "Pairing with “WH-1000XM4” …"
         # The radio's A2DP streams: the device of each by the path of its transport.
@@ -478,6 +521,15 @@ class BluetoothManager(QObject):
         self._agent_requested = False
         self.agent_registered = False
         self._pairing: str | None = None
+        # The question to the user (`pairing_request`) with the call that waits for the
+        # answer; the device the user has let pair, until when its services are welcome
+        # and whether it has been marked trusted; the device the surface is pairing whose
+        # pairing the user refused (no error for that).
+        self._pending: tuple[PairingRequest, object] | None = None
+        self._welcomed: str | None = None
+        self._welcomed_until = 0.0
+        self._trust_sent = False
+        self._refused: str | None = None
 
         self._bus.interfaces_added.connect(self._on_interfaces_added)
         self._bus.interfaces_removed.connect(self._on_interfaces_removed)
@@ -517,6 +569,24 @@ class BluetoothManager(QObject):
 
     def device(self, path: str) -> Device | None:
         return self.devices.get(path)
+
+    @property
+    def pairing_request(self) -> PairingRequest | None:
+        """The device asking the user to pair, None while none does."""
+        return None if self._pending is None else self._pending[0]
+
+    @property
+    def visible_name(self) -> str:
+        """The name devices looking for one to pair with list the radio under."""
+        return self.adapter_alias or self.adapter_name or RADIO_NAME
+
+    @property
+    def visible_seconds_left(self) -> int | None:
+        """How long the radio stays visible, in whole seconds rounded up; None while it
+        is not, or without an end."""
+        if not self.visible or self._visible_until is None:
+            return None
+        return max(0, math.ceil(self._visible_until - _clock()))
 
     @property
     def phones(self) -> list[Device]:
@@ -565,7 +635,13 @@ class BluetoothManager(QObject):
             self._stop_discovery()
 
     def shutdown(self) -> None:
+        """Ends a discovery, the visibility and a question to the user: without the
+        radio there is nobody to answer one."""
         self.stop()
+        if self._pending is not None:
+            self.refuse_pairing()
+        if self.visible:
+            self.set_visible(False)
 
     # --- Reading ----------------------------------------------------------------------
 
@@ -590,8 +666,8 @@ class BluetoothManager(QObject):
         self.adapter, properties, self.devices = parse_managed_objects(reply.value)
         self._transports = parse_transports(reply.value)
         self.players, self.phone_streams, self._addressed = parse_media(reply.value, _clock())
-        self.powered = bool(properties.get("Powered", False))
-        self.discovering = bool(properties.get("Discovering", False))
+        self._reset_adapter()
+        self._take_adapter(properties)
         # Which of those connected came last is not known: the one holding A2DP counts
         # as the newest, so that the radio keeps playing where it plays.
         connected = sorted(
@@ -603,9 +679,39 @@ class BluetoothManager(QObject):
         self.changed.emit()
         self.media_changed.emit()
 
+    def _reset_adapter(self) -> None:
+        self.powered = self.discovering = self.visible = False
+        self._visible_timeout = 0
+        self._visible_until = None
+        self.adapter_alias = self.adapter_name = ""
+
+    def _take_adapter(self, changed: dict) -> None:
+        """Applies properties of the adapter: all at the start, those changed later."""
+        if "Powered" in changed:
+            self.powered = bool(changed["Powered"])
+            if not self.powered:
+                self.discovering = False
+        if "Discovering" in changed:
+            self.discovering = bool(changed["Discovering"])
+            if not self.discovering:
+                self._discovery_started = False
+                self._discovery_timer.stop()
+        if "Alias" in changed:
+            self.adapter_alias = str(changed["Alias"] or "")
+        if "Name" in changed:
+            self.adapter_name = str(changed["Name"] or "")
+        timeout_changed = "DiscoverableTimeout" in changed
+        if timeout_changed:
+            self._visible_timeout = _int_or_none(changed["DiscoverableTimeout"]) or 0
+        if "Discoverable" in changed or (timeout_changed and self.visible):
+            # BlueZ counts the time anew from either; it tells neither when it ends.
+            self.visible = bool(changed.get("Discoverable", self.visible))
+            ending = self.visible and self._visible_timeout > 0
+            self._visible_until = _clock() + self._visible_timeout if ending else None
+
     def _forget_all(self) -> None:
         self.adapter = None
-        self.powered = self.discovering = False
+        self._reset_adapter()
         self.devices = {}
         self._transports = {}
         self._connected_order = {}
@@ -628,9 +734,8 @@ class BluetoothManager(QObject):
     def _on_interfaces_added(self, path: str, interfaces: dict) -> None:
         if ADAPTER in interfaces and self.adapter is None:
             self.adapter = path
-            properties = interfaces[ADAPTER]
-            self.powered = bool(properties.get("Powered", False))
-            self.discovering = bool(properties.get("Discovering", False))
+            self._reset_adapter()
+            self._take_adapter(interfaces[ADAPTER])
             self.service_present = True
         if DEVICE in interfaces:
             self.devices[path] = device_from_properties(
@@ -639,6 +744,7 @@ class BluetoothManager(QObject):
             self._mark_a2dp(path)
             if self.devices[path].connected:
                 self._note_connected(path)
+            self._trust_welcomed()
         elif BATTERY in interfaces and path in self.devices:
             self.devices[path] = update_device(self.devices[path], BATTERY, interfaces[BATTERY])
         if MEDIA_TRANSPORT in interfaces:
@@ -671,6 +777,10 @@ class BluetoothManager(QObject):
             self.devices.pop(path, None)
             self._connected_order.pop(path, None)
             self._transports = {t: d for t, d in self._transports.items() if d != path}
+            if path == self._welcomed:
+                self._welcomed = None
+            if self.pairing_request is not None and self.pairing_request.device == path:
+                self._drop_request()
         elif BATTERY in names and path in self.devices:
             self.devices[path] = replace(self.devices[path], battery=None)
         if MEDIA_TRANSPORT in names and path in self._transports:
@@ -704,15 +814,7 @@ class BluetoothManager(QObject):
             return
         connected = False
         if interface == ADAPTER and path == self.adapter:
-            if "Powered" in changed:
-                self.powered = bool(changed["Powered"])
-                if not self.powered:
-                    self.discovering = False
-            if "Discovering" in changed:
-                self.discovering = bool(changed["Discovering"])
-                if not self.discovering:
-                    self._discovery_started = False
-                    self._discovery_timer.stop()
+            self._take_adapter(changed)
         elif interface in (DEVICE, BATTERY) and path in self.devices:
             before = self.devices[path]
             self.devices[path] = update_device(before, interface, changed)
@@ -722,6 +824,8 @@ class BluetoothManager(QObject):
                     connected = True
                 else:
                     self._connected_order.pop(path, None)
+            if path == self._welcomed:
+                self._trust_welcomed()
         else:
             return
         # The connection first: a listener of both learns it before it acts on the change.
@@ -745,9 +849,10 @@ class BluetoothManager(QObject):
             self._read()
             self._register_agent()
             return
-        # bluetoothd went, and its agents with it.
+        # bluetoothd went, and its agents with it: nobody waits for an answer.
         self._agent_requested = self.agent_registered = False
-        self._pairing = None
+        self._pairing = self._welcomed = self._refused = None
+        self._drop_request()
         self.service_present = False
         self._forget_all()
         self.activity = ""
@@ -803,28 +908,41 @@ class BluetoothManager(QObject):
         self.agent_registered = True
         logger.info("Bluetooth agent registered (%s); pairings are kept", AGENT_CAPABILITY)
 
-    def answer_agent(self, method: str, arguments: list) -> list:
-        """What the agent answers BlueZ: the return values of `method`, or `Rejected`.
-        Yes only for the device the surface is pairing: a confirmation, an authorization,
-        a service, the PIN of an old headset (a passkey to type in it cannot give). Any
-        other device is refused: one the radio did not pair gets no service, and one it
-        did is trusted, for which BlueZ does not ask."""
+    def answer_agent(self, method: str, arguments: list, call: object = None) -> list | None:
+        """What the agent answers BlueZ: the return values of `method`, None where the
+        user is asked first (`pairing_request`; `accept_pairing` or `refuse_pairing`
+        answers `call` then), or `Rejected`.
+
+        A number to compare (a phone pairing), and a device pairing of its own accord
+        without one, go to the user: for the device the surface is pairing, and for any
+        while the radio is visible. Besides, yes only for the device the surface is
+        pairing (an authorization, a service, the PIN of an old headset; a passkey to
+        type in it cannot give) and for the services of the device the user has just
+        let pair. Any other device is refused: one nobody let pair gets no service, and
+        one paired is trusted, for which BlueZ does not ask."""
         device = str(arguments[0]) if arguments else ""
         known = self.devices.get(device)
         name = known.name if known is not None else device
         being_paired = bool(device) and device == self._pairing
+        welcomed = bool(device) and device == self._welcomed and _clock() < self._welcomed_until
         if method in ("Release", "Cancel"):
+            # Cancel: the pairing asked about ended on the other side, or BlueZ stopped
+            # waiting for the answer.
             logger.info("Bluetooth agent: %s", method)
             if method == "Release":
                 self._agent_requested = self.agent_registered = False
+            self._drop_request()
             return []
         if method in ("DisplayPinCode", "DisplayPasskey"):
             logger.info("Bluetooth agent: %s for %s", method, name)
             return []
-        if being_paired and method in (
-            "RequestConfirmation",
-            "RequestAuthorization",
-            "AuthorizeService",
+        if method == "RequestConfirmation" and (being_paired or self.visible):
+            passkey = _int_or_none(arguments[1]) if len(arguments) > 1 else None
+            return self._ask(PairingRequest(device, name, passkey), call)
+        if method == "RequestAuthorization" and not being_paired and self.visible:
+            return self._ask(PairingRequest(device, name), call)
+        if (being_paired and method in ("RequestAuthorization", "AuthorizeService")) or (
+            welcomed and method == "AuthorizeService"
         ):
             logger.info("Bluetooth agent: %s for %s accepted", method, name)
             return []
@@ -835,9 +953,69 @@ class BluetoothManager(QObject):
             "Bluetooth agent: %s for %s refused (%s)",
             method,
             name,
-            "no passkey to type" if being_paired else "not being paired from the radio",
+            "no passkey to type" if being_paired else "nobody let it pair",
         )
         raise Rejected(ERROR_REJECTED, "Refused by the radio")
+
+    def _ask(self, request: PairingRequest, call: object) -> None:
+        """Puts `request` to the user; the answer goes to `call` later."""
+        if self._pending is not None:
+            # BlueZ asks about another pairing: the question before is void.
+            _request, before = self._pending
+            self._bus.refuse(before, ERROR_REJECTED, "Another pairing came first")
+        self._pending = (request, call)
+        logger.info(
+            "Bluetooth agent: %s asks to pair (%s); asking the user",
+            request.name,
+            "a number to compare" if request.passkey is not None else "no number",
+        )
+        self.pairing_changed.emit()
+
+    def accept_pairing(self) -> None:
+        """The user's yes to `pairing_request`: the pairing goes on. A device pairing of
+        its own accord may then use its services, and is marked trusted once paired."""
+        if self._pending is None:
+            return
+        request, call = self._pending
+        self._pending = None
+        self._bus.reply(call, [])
+        logger.info("Bluetooth agent: the user let %s pair", request.name)
+        if request.device != self._pairing:
+            self._welcomed = request.device
+            self._welcomed_until = _clock() + WELCOME_SECONDS
+            self._trust_sent = False
+            self._trust_welcomed()
+        self.pairing_changed.emit()
+
+    def refuse_pairing(self) -> None:
+        """The user's no to `pairing_request`: the pairing ends."""
+        if self._pending is None:
+            return
+        request, call = self._pending
+        self._pending = None
+        self._bus.refuse(call, ERROR_REJECTED, "Refused by the user")
+        logger.info("Bluetooth agent: the user refused to pair with %s", request.name)
+        if request.device == self._pairing:
+            self._refused = request.device
+        self.pairing_changed.emit()
+
+    def _drop_request(self) -> None:
+        """Forgets the question to the user: nobody waits for its answer any more."""
+        if self._pending is not None:
+            self._pending = None
+            self.pairing_changed.emit()
+
+    def _trust_welcomed(self) -> None:
+        """Marks the device the user has let pair trusted once it is paired: it then
+        connects again of its own accord, and BlueZ no longer asks for its services."""
+        device = self.devices.get(self._welcomed) if self._welcomed else None
+        if device is None:
+            return
+        if device.trusted:
+            self._welcomed = None
+        elif device.paired and not self._trust_sent:
+            self._trust_sent = True
+            self._bus.set_property(device.path, DEVICE, "Trusted", True, lambda _reply: None)
 
     # --- Actions ----------------------------------------------------------------------
 
@@ -845,6 +1023,30 @@ class BluetoothManager(QObject):
         if self.adapter is None:
             return
         self._bus.set_property(self.adapter, ADAPTER, "Powered", on, self._on_action_done)
+
+    def set_visible(self, on: bool) -> None:
+        """Lets devices looking for one to pair with find the radio for
+        `VISIBLE_SECONDS` (on), or no longer. An adapter named after the system takes the
+        name `RADIO_NAME` first."""
+        if self.adapter is None or not self.powered:
+            return
+        if on:
+            if not self.adapter_alias or self.adapter_alias == self.adapter_name:
+                self._bus.set_property(
+                    self.adapter, ADAPTER, "Alias", RADIO_NAME, self._on_adapter_set
+                )
+            self._bus.set_property(
+                self.adapter,
+                ADAPTER,
+                "DiscoverableTimeout",
+                self._bus.uint32(VISIBLE_SECONDS),
+                self._on_adapter_set,
+            )
+        self._bus.set_property(self.adapter, ADAPTER, "Discoverable", on, self._on_adapter_set)
+
+    def _on_adapter_set(self, reply: Reply) -> None:
+        if not reply.ok:
+            self.failed.emit(error_text(reply))
 
     def scan(self) -> None:
         """Lets the adapter look for classic Bluetooth devices for `DISCOVERY_SECONDS`."""
@@ -893,7 +1095,14 @@ class BluetoothManager(QObject):
         )
 
     def _on_paired(self, device: Device, reply: Reply) -> None:
+        if self.pairing_request is not None and self.pairing_request.device == device.path:
+            self._drop_request()  # over, one way or the other
         if not reply.ok and reply.error != ERROR_ALREADY_EXISTS:
+            if self._refused == device.path:
+                # The user said no: nothing went wrong.
+                self._refused = self._pairing = None
+                self._set_activity("")
+                return
             self._fail(reply)
             return
         # Trusted: BlueZ lets it reconnect on its own, without asking an agent.

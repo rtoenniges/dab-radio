@@ -50,6 +50,8 @@ FONT_PX = 20
 TITLE_FONT_PX = 34
 LARGE_FONT_PX = 24
 SMALL_FONT_PX = 16
+# The number a phone pairing shows as well (`ui.touch.pairing_view`).
+PASSKEY_FONT_PX = 64
 
 # The typeface, Adobe's Source Sans 3 (SIL Open Font License, beside the files). Left to
 # the system, the Raspberry Pi draws DejaVu Sans, about 12 % wider than Segoe UI on
@@ -173,6 +175,7 @@ def stylesheet(theme: Theme) -> str:
     QLabel[role="title"] {{ font-size: {TITLE_FONT_PX}px; font-weight: bold; }}
     QLabel[role="large"] {{ font-size: {LARGE_FONT_PX}px; }}
     QLabel[role="headline"] {{ font-size: {LARGE_FONT_PX}px; font-weight: bold; }}
+    QLabel[role="passkey"] {{ font-size: {PASSKEY_FONT_PX}px; font-weight: bold; }}
     QLabel[role="muted"] {{ color: {t.muted}; }}
     QLabel[role="small"] {{ color: {t.muted}; font-size: {SMALL_FONT_PX}px; }}
     QLabel[role="heading"] {{ color: {t.muted}; font-size: {SMALL_FONT_PX}px; font-weight: bold; }}

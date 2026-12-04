@@ -13,6 +13,7 @@ from PyQt6.QtCore import QObject
 from PyQt6.QtDBus import QDBusMessage, QDBusObjectPath
 from PyQt6.QtWidgets import QApplication
 
+from net import bluetooth as bluetooth_module
 from net.bluetooth import (
     A2DP_SINK_UUID,
     A2DP_SOURCE_UUID,
@@ -31,11 +32,15 @@ from net.bluetooth import (
     MEDIA_TRANSPORT,
     OTHER,
     PHONE,
+    RADIO_NAME,
     SERVICE,
     SPEAKER,
+    VISIBLE_SECONDS,
+    WELCOME_SECONDS,
     BluetoothAgent,
     BluetoothManager,
     Device,
+    PairingRequest,
     device_from_properties,
     error_text,
     parse_managed_objects,
@@ -57,6 +62,7 @@ from net.dbus import (
 from tests.fake_bluez import (
     BOSE,
     HCI0,
+    IPHONE,
     JBL,
     SONY,
     SONY_TRANSPORT,
@@ -383,6 +389,7 @@ def test_the_qt_bus_is_made_and_called_without_a_system_bus():
     assert isinstance(bus.connected, bool)
     bus.call("/", OBJECT_MANAGER, "GetManagedObjects", [], lambda _reply: None)
     assert isinstance(bus.variant(True), object) and bus.object_path("/x") is not None
+    assert bus.uint16(5) is not None and bus.uint32(180) is not None
     assert isinstance(bus.register_object("/org/dabradio/test", QObject()), bool)
     message = QDBusMessage.createMethodCall(SERVICE, "/x", AGENT, "Cancel")
     bus.reply(message, [])
@@ -395,12 +402,13 @@ def test_the_qt_bus_is_made_and_called_without_a_system_bus():
 def test_starting_offers_the_agent_and_makes_it_the_default(manager, bus):
     assert isinstance(bus.exported[AGENT_PATH], BluetoothAgent)
     assert bus.calls_of("RegisterAgent") == [
-        ("/org/bluez", AGENT_MANAGER, "RegisterAgent", [AGENT_PATH, "NoInputNoOutput"])
+        ("/org/bluez", AGENT_MANAGER, "RegisterAgent", [AGENT_PATH, "DisplayYesNo"])
     ]
     assert bus.calls_of("RequestDefaultAgent") == [
         ("/org/bluez", AGENT_MANAGER, "RequestDefaultAgent", [AGENT_PATH])
     ]
-    assert manager.agent_registered and AGENT_CAPABILITY == "NoInputNoOutput"
+    # A display and a yes and a no: a phone pairing compares a number.
+    assert manager.agent_registered and AGENT_CAPABILITY == "DisplayYesNo"
 
     manager.start()  # the page shown: no second registration
     assert len(bus.calls_of("RegisterAgent")) == 1
@@ -427,7 +435,7 @@ def test_an_agent_bluez_refuses_is_not_made_the_default_and_tried_again_later(bu
 
 
 def test_the_agents_slots_carry_the_signatures_bluez_calls(bus):
-    meta = BluetoothAgent(bus, lambda _method, _arguments: []).metaObject()
+    meta = BluetoothAgent(bus, lambda _method, _arguments, _call: []).metaObject()
     slots = {
         bytes(meta.method(i).methodSignature()).decode(): meta.method(i).typeName()
         for i in range(meta.methodOffset(), meta.methodCount())
@@ -448,31 +456,64 @@ def test_the_agents_slots_carry_the_signatures_bluez_calls(bus):
     assert meta.classInfo(meta.indexOfClassInfo("D-Bus Interface")).value() == AGENT
 
 
-def test_the_agent_says_yes_only_to_the_device_being_paired(manager, bus):
-    agent = bus.exported[AGENT_PATH]
-    a2dp = "0000110d-0000-1000-8000-00805f9b34fb"
+# What the agent does with a call that waits for the user's answer.
+ASKED = "asked"
+A2DP_SERVICE = "0000110d-0000-1000-8000-00805f9b34fb"
 
-    def ask(method: str, *arguments) -> list | None:
-        """Calls the slot as Qt would; the values replied, None for a refusal."""
+
+def _asker(bus: FakeBus):
+    """Calls a slot of the agent as Qt would: the values replied, None for a refusal,
+    `ASKED` while the call waits for the user."""
+    agent = bus.exported[AGENT_PATH]
+
+    def ask(method: str, *arguments) -> list | str | None:
         message = QDBusMessage.createMethodCall(SERVICE, AGENT_PATH, AGENT, method)
         answered, refused = len(bus.answered), len(bus.refused)
         getattr(agent, method)(*arguments, message)
         assert message.isDelayedReply()
         if len(bus.answered) > answered:
             return bus.answered[-1][1]
-        assert len(bus.refused) == refused + 1 and bus.refused[-1][1] == ERROR_REJECTED
-        return None
+        if len(bus.refused) > refused:
+            assert len(bus.refused) == refused + 1 and bus.refused[-1][1] == ERROR_REJECTED
+            return None
+        return ASKED
 
+    return ask
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    class Clock:
+        now = 1000.0
+
+        def __call__(self) -> float:
+            return self.now
+
+    clock = Clock()
+    monkeypatch.setattr(bluetooth_module, "_clock", clock)
+    return clock
+
+
+def test_the_agent_says_yes_only_to_the_device_being_paired(manager, bus):
+    ask = _asker(bus)
+    a2dp = A2DP_SERVICE
     bose, sony = QDBusObjectPath(BOSE), QDBusObjectPath(SONY)
-    # Nobody is being paired: a device asking on its own gets nothing.
+    # Nobody is being paired and the radio is not visible: a device asking on its own
+    # gets nothing.
     assert ask("RequestAuthorization", bose) is None
     assert ask("RequestConfirmation", bose, 123456) is None
     assert ask("AuthorizeService", bose, a2dp) is None
     assert ask("RequestPinCode", bose) is None
+    assert manager.pairing_request is None
 
     bus.holding = True
     manager.pair(manager.device(BOSE))
-    assert ask("RequestConfirmation", bose, 123456) == []
+    # A number to compare goes to the user, even for the device being paired.
+    assert ask("RequestConfirmation", bose, 123456) == ASKED
+    assert manager.pairing_request == PairingRequest(BOSE, "LE-Bose QC45", 123456)
+    manager.accept_pairing()
+    assert bus.answered[-1][0].member() == "RequestConfirmation" and bus.answered[-1][1] == []
+    assert manager.pairing_request is None
     assert ask("RequestAuthorization", bose) == []
     assert ask("AuthorizeService", bose, a2dp) == []
     assert ask("RequestPinCode", bose) == ["0000"]
@@ -496,6 +537,158 @@ def test_a_failed_pairing_ends_the_yes_of_the_agent(manager, bus):
     manager.pair(manager.device(BOSE))
     with pytest.raises(Rejected):
         manager.answer_agent("RequestAuthorization", [BOSE])
+
+
+def test_a_pairing_from_the_radio_the_user_refuses_ends_without_an_error(manager, bus):
+    failed = _Recorder(manager.failed)
+    ask = _asker(bus)
+    bus.holding = True
+    manager.pair(manager.device(PIXEL))
+    assert ask("RequestConfirmation", QDBusObjectPath(PIXEL), 7) == ASKED
+    assert manager.pairing_request.passkey == 7
+
+    manager.refuse_pairing()
+    assert bus.refused[-1][0].member() == "RequestConfirmation"
+    assert bus.refused[-1][1] == ERROR_REJECTED
+    bus.answers[(DEVICE, "Pair")] = Reply(
+        None, "org.bluez.Error.AuthenticationRejected", "Authentication Rejected"
+    )
+    bus.release()
+    assert failed.calls == [] and manager.activity == ""
+    assert bus.calls_of("Connect") == []
+
+
+# --- Pairing from the phone ---------------------------------------------------------------
+
+
+def test_visible_the_radio_takes_its_name_and_stays_so_for_three_minutes(manager, bus, clock):
+    changed = _Recorder(manager.changed)
+    assert not manager.visible and manager.visible_seconds_left is None
+    assert manager.adapter_alias == manager.adapter_name == "raspberrypi"
+
+    manager.set_visible(True)
+    sets = [c[3][1:] for c in bus.calls_of("Set")]
+    assert sets == [
+        ["Alias", RADIO_NAME],
+        ["DiscoverableTimeout", VISIBLE_SECONDS],
+        ["Discoverable", True],
+    ]
+    assert manager.visible and manager.visible_name == "DAB+ Radio" and changed.calls
+    assert manager.visible_seconds_left == 180 == VISIBLE_SECONDS
+    clock.now += 19.5
+    assert manager.visible_seconds_left == 161  # rounded up
+
+    # BlueZ ends it when the time is up.
+    bus._set(HCI0, ADAPTER, "Discoverable", False)
+    assert not manager.visible and manager.visible_seconds_left is None
+
+    # A name of its own stays; the tap again ends it early.
+    bus._set(HCI0, ADAPTER, "Alias", "Kitchen")
+    manager.set_visible(True)
+    assert [c[3][1] for c in bus.calls_of("Set")][3:] == ["DiscoverableTimeout", "Discoverable"]
+    assert manager.visible_name == "Kitchen"
+    manager.set_visible(False)
+    assert bus.calls_of("Set")[-1][3][1:] == ["Discoverable", False] and not manager.visible
+
+
+def test_visible_only_with_the_adapter_on(manager, bus):
+    bus._set(HCI0, ADAPTER, "Powered", False)
+    manager.set_visible(True)
+    assert bus.calls_of("Set") == []
+
+
+def test_a_phone_pairing_while_visible_asks_the_user_and_is_trusted_once_paired(
+    manager, bus, clock
+):
+    asked = _Recorder(manager.pairing_changed)
+    ask = _asker(bus)
+    iphone = QDBusObjectPath(IPHONE)
+    manager.set_visible(True)
+    bus.add_device()
+
+    assert ask("RequestConfirmation", iphone, 482913) == ASKED
+    assert manager.pairing_request == PairingRequest(IPHONE, "iPhone", 482913)
+    assert len(asked.calls) == 1
+    # Its services wait for the yes.
+    assert ask("AuthorizeService", iphone, A2DP_SERVICE) is None
+
+    manager.accept_pairing()
+    assert bus.answered[-1][1] == [] and manager.pairing_request is None
+    assert len(asked.calls) == 2
+    assert ask("AuthorizeService", iphone, A2DP_SERVICE) == []
+    assert ask("AuthorizeService", QDBusObjectPath(BOSE), A2DP_SERVICE) is None
+
+    # Paired, it is marked trusted, once.
+    bus._set(IPHONE, DEVICE, "Paired", True)
+    assert [c[3][1:] for c in bus.calls_of("Set") if c[0] == IPHONE] == [["Trusted", True]]
+    assert manager.device(IPHONE).trusted
+    bus._set(IPHONE, DEVICE, "Connected", True)
+    assert len([c for c in bus.calls_of("Set") if c[0] == IPHONE]) == 1
+
+
+def test_the_yes_to_the_services_of_a_device_let_pair_runs_out(manager, bus, clock):
+    ask = _asker(bus)
+    iphone = QDBusObjectPath(IPHONE)
+    manager.set_visible(True)
+    bus.add_device()
+    ask("RequestConfirmation", iphone, 1)
+    manager.accept_pairing()
+    clock.now += WELCOME_SECONDS + 1
+    assert ask("AuthorizeService", iphone, A2DP_SERVICE) is None
+
+
+def test_a_pairing_refused_cancelled_or_replaced_gets_no_yes(manager, bus):
+    asked = _Recorder(manager.pairing_changed)
+    ask = _asker(bus)
+    iphone = QDBusObjectPath(IPHONE)
+    manager.set_visible(True)
+    bus.add_device()
+
+    # Refused by the user.
+    assert ask("RequestConfirmation", iphone, 1) == ASKED
+    manager.refuse_pairing()
+    assert bus.refused[-1][1] == ERROR_REJECTED and bus.refused[-1][2] == "Refused by the user"
+    assert manager.pairing_request is None
+    assert ask("AuthorizeService", iphone, A2DP_SERVICE) is None
+
+    # Cancelled by BlueZ (the phone gave up, or the time for the answer ran out).
+    assert ask("RequestConfirmation", iphone, 2) == ASKED
+    assert ask("Cancel") == []
+    assert manager.pairing_request is None
+    manager.accept_pairing()  # nothing left to answer
+    assert bus.answered[-1][0].member() == "Cancel"
+
+    # Another pairing before the answer: the first is void.
+    assert ask("RequestConfirmation", iphone, 3) == ASKED
+    # (Called directly: the refusal of the first is not this call's.)
+    assert manager.answer_agent("RequestAuthorization", [PIXEL], "second") is None
+    assert bus.refused[-1][0].member() == "RequestConfirmation"
+    assert manager.pairing_request == PairingRequest(PIXEL, "Pixel 8", None)
+
+    # The device going takes its question along.
+    bus.objects.pop(PIXEL)
+    bus.interfaces_removed.emit(PIXEL, [DEVICE])
+    assert manager.pairing_request is None
+    assert len(asked.calls) == 7
+
+
+def test_shutting_down_refuses_the_question_and_ends_the_visibility(manager, bus):
+    ask = _asker(bus)
+    manager.set_visible(True)
+    bus.add_device()
+    assert ask("RequestConfirmation", QDBusObjectPath(IPHONE), 5) == ASKED
+    manager.shutdown()
+    assert bus.refused[-1][0].member() == "RequestConfirmation"
+    assert not manager.visible and manager.pairing_request is None
+
+
+def test_bluez_going_drops_the_question(manager, bus):
+    ask = _asker(bus)
+    manager.set_visible(True)
+    bus.add_device()
+    ask("RequestConfirmation", QDBusObjectPath(IPHONE), 5)
+    bus.service_changed.emit(False)
+    assert manager.pairing_request is None and not manager.visible
 
 
 # --- The radio's A2DP stream ------------------------------------------------------------
