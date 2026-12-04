@@ -92,6 +92,7 @@ from ui.touch.icons import symbol_icon, symbol_pixmap
 from ui.touch.journaline_view import JournalineCard, JournalinePage
 from ui.touch.overlay import ActionSheet
 from ui.touch.pager import SWIPE_SLOP
+from ui.touch.phone_view import PhonePanel, set_chip, source_chip
 from ui.touch.quality import ReceptionQuality
 from ui.touch.recordings_view import RecordingsPage
 from ui.touch.signal_panels import ConstellationPanel, FrameTally, SignalPanel
@@ -619,9 +620,16 @@ class RadioPage(QWidget):
         header.setSpacing(16)
         header.addWidget(self._logo_label)
         header.addLayout(names, stretch=1)
+        # A phone connected: the chip to it, at the end of the heading line.
+        self._phone_chip = source_chip()
+        self._phone_chip.clicked.connect(controller.select_phone)
+        heading = QHBoxLayout()
+        heading.setSpacing(12)
+        heading.addWidget(self._filter_label, stretch=1)
+        heading.addWidget(self._phone_chip)
         station = QVBoxLayout()
         station.setSpacing(8)
-        station.addWidget(self._filter_label)
+        station.addLayout(heading)
         station.addLayout(header)
         reception = QHBoxLayout()
         reception.setSpacing(12)
@@ -661,11 +669,19 @@ class RadioPage(QWidget):
         # Whatever changes in the column may take the room of the Journaline card.
         details_widget.installEventFilter(self)
 
-        top = QHBoxLayout()
+        station_view = set_role(QWidget(), "transparent")
+        top = QHBoxLayout(station_view)
         top.setContentsMargins(0, 24, 0, 16)
         top.setSpacing(32)
         top.addWidget(self._slide_area, alignment=Qt.AlignmentFlag.AlignVCenter)
         top.addWidget(details_widget)
+        self._station_view = station_view
+        # In its place while a phone is the source (`ui.phone_source`).
+        self._phone_panel = PhonePanel(SLIDE_SIZE, LOGO_SIZE, DETAILS_WIDTH)
+        self._phone_panel.back.clicked.connect(controller.leave_phone)
+        self._views = QStackedWidget()
+        self._views.addWidget(station_view)
+        self._views.addWidget(self._phone_panel)
 
         self._previous_button = self._transport_button(lambda: self._step(-1))
         self._play_button = self._transport_button(self._on_play_clicked)
@@ -726,11 +742,11 @@ class RadioPage(QWidget):
         layout = QVBoxLayout(player)
         layout.setContentsMargins(24, 0, 24, 16)
         layout.setSpacing(0)
-        layout.addLayout(top, stretch=1)
+        layout.addWidget(self._views, stretch=1)
         layout.addWidget(bottom_bar)
         # On the corner of the slide, outside the layout like the star: the way to the
         # recordings, with the count of titles in the ring (`_place_recordings_badge`).
-        self._recordings_button = set_role(QToolButton(player), "badge")
+        self._recordings_button = set_role(QToolButton(station_view), "badge")
         self._recordings_button.setIconSize(QSize(BADGE_SIZE, BADGE_SIZE))
         self._recordings_button.setToolTip(tr("Recordings"))
         self._recordings_button.clicked.connect(self.show_recordings)
@@ -786,6 +802,8 @@ class RadioPage(QWidget):
         directory.changed.connect(self._show_station)
         guide.changed.connect(self._load_schedule)
         journaline.changed.connect(self._on_journaline_changed)
+        controller.phone_changed.connect(self._show_phone)
+        controller.announcement_switching_changed.connect(self._show_phone)
 
         self._reset_service()
         stored = controller.settings.value(SETTINGS_RADIO_DISPLAY, SLIDESHOW)
@@ -821,6 +839,7 @@ class RadioPage(QWidget):
         self._guide_card.apply_theme(theme)
         self._journaline_card.apply_theme(theme)
         self._journaline_page.apply_theme(theme)
+        self._phone_panel.apply_theme(theme)
         self._show_output()
         self._on_state_changed(self._controller.state)
         self._show_station()
@@ -829,6 +848,7 @@ class RadioPage(QWidget):
         self._choice.apply_theme(theme)
         for panel in self._panels.values():
             panel.apply_theme(theme)
+        self._show_phone()
 
     def _show_output(self) -> None:
         """The loudspeaker button shows headphones while the audio goes to a Bluetooth
@@ -1213,6 +1233,12 @@ class RadioPage(QWidget):
         )
 
     def _step(self, offset: int) -> None:
+        if self.phone_shown():
+            if offset > 0:
+                self._controller.next_phone_track()
+            else:
+                self._controller.previous_phone_track()
+            return
         station = self._directory.neighbour(offset)
         if station is not None:
             self._controller.play_service(station.channel, station.sid)
@@ -1223,7 +1249,9 @@ class RadioPage(QWidget):
             self._controller.set_favourite(*station.key, checked)
 
     def _on_play_clicked(self) -> None:
-        if self._controller.is_receiving:
+        if self.phone_shown():
+            self._controller.toggle_phone()
+        elif self._controller.is_receiving:
             self._controller.stop_reception()
         elif self._controller.selected_sid is None:
             self.stations_requested.emit()
@@ -1233,6 +1261,21 @@ class RadioPage(QWidget):
     # --- Reception --------------------------------------------------------------------
 
     def _on_state_changed(self, state: ReceptionState) -> None:
+        self._show_transport()
+        self._show_reception()
+        self._show_phone()
+
+    def _show_transport(self) -> None:
+        """Previous, play and next: the stations and reception, or the phone's tracks
+        while it is the source."""
+        phone = self._controller.phone_state if self.phone_shown() else None
+        if phone is not None:
+            icon = "pause" if phone.playing else "play"
+            self._play_button.setIcon(symbol_icon(icon, self._theme.color("text"), ICON_SIZE))
+            for button in (self._previous_button, self._play_button, self._next_button):
+                button.setEnabled(True)
+            return
+        state = self._controller.state
         receiving = state in (ReceptionState.CONNECTING, ReceptionState.RECEIVING)
         icon = "stop" if receiving else "play"
         self._play_button.setIcon(symbol_icon(icon, self._theme.color("text"), ICON_SIZE))
@@ -1240,7 +1283,39 @@ class RadioPage(QWidget):
         stepping = state in (ReceptionState.IDLE, ReceptionState.RECEIVING)
         self._previous_button.setEnabled(stepping)
         self._next_button.setEnabled(stepping)
-        self._show_reception()
+
+    # --- A phone as the source --------------------------------------------------------
+
+    def phone_shown(self) -> bool:
+        """Whether the page shows the phone: it is the source, and nothing interrupts
+        it (during an announcement the station is heard, and shown)."""
+        return self._views.currentWidget() is self._phone_panel
+
+    def _show_phone(self, *_args: object) -> None:
+        """The phone in the place of the station while it is the source; else, while
+        one is connected, the chip to it."""
+        controller = self._controller
+        phone = controller.phone_state
+        shown = phone is not None and phone.active and not phone.interrupted
+        station = self._directory.current()
+        station_name = "" if station is None else station.label
+        if shown:
+            if controller.announcement_switching:
+                background = tr("In the background: {station} · announcements on").format(
+                    station=station_name
+                )
+            else:
+                background = tr("In the background: {station}").format(station=station_name)
+            self._phone_panel.show_state(phone, station_name, background if station else "")
+        if shown != self.phone_shown():
+            self._views.setCurrentWidget(self._phone_panel if shown else self._station_view)
+        self._show_transport()
+        # Not while an announcement interrupts the phone: it plays on by itself after.
+        offered = phone is not None and not phone.active
+        chip = self._phone_chip
+        if offered:
+            set_chip(chip, "phone", phone.name, self._theme)
+        chip.setVisible(offered)
 
     def _reset_service(self) -> None:
         """Everything of the previous station goes: label, images, reception figures,
@@ -1371,6 +1446,8 @@ class RadioPage(QWidget):
         self._slides.tick(now)
         self._update_slide()
         self._show_guide_card()
+        if self.phone_shown():
+            self._phone_panel.tick()
 
     def _update_slide(self) -> None:
         """Shows the slide the station presents now (normal mode, clause 5.2), and

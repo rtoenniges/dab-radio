@@ -35,6 +35,13 @@ The manager therefore tells which devices take audio (`Device.audio`), which one
 A2DP (`Device.a2dp`, from the transport BlueZ publishes for it) and in which order they
 connected; moving A2DP from one to the other is `audio.bluetooth_route`'s.
 
+A phone plays the other way, to the radio (`net.bluetooth_media`): it lists the source
+of A2DP among its UUIDs (`Device.plays_to_radio`), its stream is a transport on the
+radio's sink side (`phone_streams`), and its player tells over AVRCP what plays
+(`players`) and takes Play, Pause, Next and Previous (`control_phone`). Changes of these
+come through `media_changed`, not `changed`: a player reports its position with every
+seek, and nothing that follows the devices needs that.
+
 On Windows there is no system bus; the surface says so and leaves pairing to the
 system, where headphones are an output like any other.
 """
@@ -42,12 +49,25 @@ system, where headphones are an output like any other.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from PyQt6.QtCore import QObject, QTimer, pyqtClassInfo, pyqtSignal, pyqtSlot
 
 from i18n import tr
+from net.bluetooth_media import (
+    COMMANDS,
+    MEDIA_CONTROL,
+    MEDIA_PLAYER,
+    VOLUME_MAX,
+    PhonePlayer,
+    PhoneStream,
+    player_from_properties,
+    stream_from_properties,
+    update_player,
+    update_stream,
+)
 from net.dbus import (
     ERROR_ACCESS_DENIED,
     ERROR_NO_REPLY,
@@ -63,6 +83,7 @@ from net.dbus import (
 )
 
 logger = logging.getLogger(__name__)
+_clock = time.monotonic
 
 SERVICE = "org.bluez"
 ADAPTER = "org.bluez.Adapter1"
@@ -71,7 +92,8 @@ BATTERY = "org.bluez.Battery1"
 # The stream of A2DP to a device, while it is set up (`.../dev_…/sep1/fd0`).
 MEDIA_TRANSPORT = "org.bluez.MediaTransport1"
 # The two sides of A2DP: headphones and loudspeakers list the sink among their UUIDs,
-# the transport of the radio's stream to them carries the source (the radio's side).
+# the transport of the radio's stream to them carries the source (the radio's side). A
+# phone lists the source, and the transport of its stream to the radio the sink.
 A2DP_SINK_UUID = "0000110b-0000-1000-8000-00805f9b34fb"
 A2DP_SOURCE_UUID = "0000110a-0000-1000-8000-00805f9b34fb"
 AGENT_MANAGER = "org.bluez.AgentManager1"
@@ -135,6 +157,7 @@ class Device:
     battery: int | None = None  # percent, where the device tells
     audio: bool = False  # takes audio from the radio (lists the A2DP sink)
     a2dp: bool = False  # holds the radio's A2DP stream, the one the adapter carries
+    plays_to_radio: bool = False  # can play to the radio, a phone (lists the A2DP source)
 
     @property
     def kind(self) -> str:
@@ -162,11 +185,16 @@ def device_from_properties(path: str, properties: dict, battery: dict | None = N
         rssi=_int_or_none(properties.get("RSSI")),
         battery=_percentage(percentage),
         audio=_takes_audio(properties.get("UUIDs")),
+        plays_to_radio=_plays_to_radio(properties.get("UUIDs")),
     )
 
 
 def _takes_audio(uuids: object) -> bool:
     return isinstance(uuids, list | tuple) and A2DP_SINK_UUID in (str(u).lower() for u in uuids)
+
+
+def _plays_to_radio(uuids: object) -> bool:
+    return isinstance(uuids, list | tuple) and A2DP_SOURCE_UUID in (str(u).lower() for u in uuids)
 
 
 def transport_device(properties: dict) -> str | None:
@@ -176,6 +204,12 @@ def transport_device(properties: dict) -> str | None:
         return None
     device = str(properties.get("Device", ""))
     return device or None
+
+
+def is_phone_stream(properties: dict) -> bool:
+    """Whether a transport of BlueZ is a stream a phone plays to the radio (the radio's
+    side of it being the sink)."""
+    return str(properties.get("UUID", "")).lower() == A2DP_SINK_UUID
 
 
 def _int_or_none(value: object) -> int | None:
@@ -221,6 +255,7 @@ def update_device(device: Device, interface: str, changed: dict) -> Device:
                 fields["rssi"] = _int_or_none(value)
             case "UUIDs":
                 fields["audio"] = _takes_audio(value)
+                fields["plays_to_radio"] = _plays_to_radio(value)
     return replace(device, **fields) if fields else device
 
 
@@ -254,6 +289,26 @@ def parse_transports(objects: dict) -> dict[str, str]:
             if device is not None:
                 transports[path] = device
     return transports
+
+
+def parse_media(
+    objects: dict, now: float
+) -> tuple[dict[str, PhonePlayer], dict[str, PhoneStream], dict[str, str]]:
+    """What phones play to the radio, from `GetManagedObjects`: their players and their
+    streams by path, and the player each device addresses (its `MediaControl1`)."""
+    players: dict[str, PhonePlayer] = {}
+    streams: dict[str, PhoneStream] = {}
+    addressed: dict[str, str] = {}
+    for path, interfaces in objects.items():
+        if MEDIA_PLAYER in interfaces:
+            players[path] = player_from_properties(path, interfaces[MEDIA_PLAYER], now)
+        transport = interfaces.get(MEDIA_TRANSPORT)
+        if transport is not None and is_phone_stream(transport):
+            streams[path] = stream_from_properties(path, transport)
+        player = interfaces.get(MEDIA_CONTROL, {}).get("Player")
+        if player:
+            addressed[path] = str(player)
+    return players, streams, addressed
 
 
 def sorted_devices(devices: dict[str, Device]) -> list[Device]:
@@ -387,6 +442,8 @@ class BluetoothManager(QObject):
     changed = pyqtSignal()
     failed = pyqtSignal(str)  # what went wrong, for the surface
     device_connected = pyqtSignal(str)  # the path of the device
+    # A player or the stream of a phone changed (`players`, `phone_streams`).
+    media_changed = pyqtSignal()
 
     def __init__(self, parent: QObject | None = None, bus: Bus | None = None) -> None:
         super().__init__(parent)
@@ -399,6 +456,11 @@ class BluetoothManager(QObject):
         self.activity = ""  # e.g. "Pairing with “WH-1000XM4” …"
         # The radio's A2DP streams: the device of each by the path of its transport.
         self._transports: dict[str, str] = {}
+        # What phones play to the radio: their players and streams by path, and the
+        # player each device addresses.
+        self.players: dict[str, PhonePlayer] = {}
+        self.phone_streams: dict[str, PhoneStream] = {}
+        self._addressed: dict[str, str] = {}
         # When each device connected, as a running number: the newest is the highest.
         self._connected_order: dict[str, int] = {}
         self._sequence = 0
@@ -456,6 +518,29 @@ class BluetoothManager(QObject):
     def device(self, path: str) -> Device | None:
         return self.devices.get(path)
 
+    @property
+    def phones(self) -> list[Device]:
+        """The connected devices that can play to the radio, the one connected last
+        first."""
+        connected = [d for d in self.devices.values() if d.connected and d.plays_to_radio]
+        connected.sort(key=lambda d: self._connected_order.get(d.path, 0), reverse=True)
+        return connected
+
+    def phone_player(self, device: str) -> PhonePlayer | None:
+        """The player of the phone at path `device`: the one it addresses, else its
+        first; None without one."""
+        addressed = self.players.get(self._addressed.get(device, ""))
+        if addressed is not None:
+            return addressed
+        return next(
+            (self.players[p] for p in sorted(self.players) if self.players[p].device == device),
+            None,
+        )
+
+    def phone_stream(self, device: str) -> PhoneStream | None:
+        """The stream the phone at path `device` sends, None while there is none."""
+        return next((s for s in self.phone_streams.values() if s.device == device), None)
+
     def device_by_address(self, address: str) -> Device | None:
         wanted = address.upper()
         return next((d for d in self.devices.values() if d.address.upper() == wanted), None)
@@ -504,6 +589,7 @@ class BluetoothManager(QObject):
         self.service_present = True
         self.adapter, properties, self.devices = parse_managed_objects(reply.value)
         self._transports = parse_transports(reply.value)
+        self.players, self.phone_streams, self._addressed = parse_media(reply.value, _clock())
         self.powered = bool(properties.get("Powered", False))
         self.discovering = bool(properties.get("Discovering", False))
         # Which of those connected came last is not known: the one holding A2DP counts
@@ -515,6 +601,7 @@ class BluetoothManager(QObject):
         for device in connected:
             self._note_connected(device.path)
         self.changed.emit()
+        self.media_changed.emit()
 
     def _forget_all(self) -> None:
         self.adapter = None
@@ -522,6 +609,9 @@ class BluetoothManager(QObject):
         self.devices = {}
         self._transports = {}
         self._connected_order = {}
+        self.players = {}
+        self.phone_streams = {}
+        self._addressed = {}
 
     def _note_connected(self, path: str) -> None:
         self._sequence += 1
@@ -557,6 +647,24 @@ class BluetoothManager(QObject):
                 self._transports[path] = device
                 self._mark_a2dp(device)
         self.changed.emit()
+        if self._add_media(path, interfaces):
+            self.media_changed.emit()
+
+    def _add_media(self, path: str, interfaces: dict) -> bool:
+        """Takes a player or a phone's stream appearing; whether there was one."""
+        added = False
+        if MEDIA_PLAYER in interfaces:
+            self.players[path] = player_from_properties(path, interfaces[MEDIA_PLAYER], _clock())
+            added = True
+        transport = interfaces.get(MEDIA_TRANSPORT)
+        if transport is not None and is_phone_stream(transport):
+            self.phone_streams[path] = stream_from_properties(path, transport)
+            added = True
+        player = interfaces.get(MEDIA_CONTROL, {}).get("Player")
+        if player:
+            self._addressed[path] = str(player)
+            added = True
+        return added
 
     def _on_interfaces_removed(self, path: str, names: list) -> None:
         if DEVICE in names:
@@ -570,8 +678,30 @@ class BluetoothManager(QObject):
         if ADAPTER in names and path == self.adapter:
             self._forget_all()
         self.changed.emit()
+        if self._remove_media(path, names):
+            self.media_changed.emit()
+
+    def _remove_media(self, path: str, names: list) -> bool:
+        """Drops a player or a phone's stream going, all of a device going; whether
+        there was one."""
+        removed = False
+        if MEDIA_PLAYER in names or DEVICE in names:
+            removed = self.players.pop(path, None) is not None
+        if MEDIA_TRANSPORT in names:
+            removed = self.phone_streams.pop(path, None) is not None or removed
+        if MEDIA_CONTROL in names or DEVICE in names:
+            removed = self._addressed.pop(path, None) is not None or removed
+        if DEVICE in names:
+            before = len(self.players) + len(self.phone_streams)
+            self.players = {p: v for p, v in self.players.items() if v.device != path}
+            self.phone_streams = {p: v for p, v in self.phone_streams.items() if v.device != path}
+            removed = removed or before != len(self.players) + len(self.phone_streams)
+        return removed
 
     def _on_properties_changed(self, path: str, interface: str, changed: dict) -> None:
+        if interface in (MEDIA_PLAYER, MEDIA_TRANSPORT, MEDIA_CONTROL):
+            self._change_media(path, interface, changed)
+            return
         connected = False
         if interface == ADAPTER and path == self.adapter:
             if "Powered" in changed:
@@ -599,6 +729,17 @@ class BluetoothManager(QObject):
             self.device_connected.emit(path)
         self.changed.emit()
 
+    def _change_media(self, path: str, interface: str, changed: dict) -> None:
+        if interface == MEDIA_PLAYER and path in self.players:
+            self.players[path] = update_player(self.players[path], changed, _clock())
+        elif interface == MEDIA_TRANSPORT and path in self.phone_streams:
+            self.phone_streams[path] = update_stream(self.phone_streams[path], changed)
+        elif interface == MEDIA_CONTROL and changed.get("Player"):
+            self._addressed[path] = str(changed["Player"])
+        else:
+            return
+        self.media_changed.emit()
+
     def _on_service_changed(self, running: bool) -> None:
         if running:
             self._read()
@@ -611,6 +752,7 @@ class BluetoothManager(QObject):
         self._forget_all()
         self.activity = ""
         self.changed.emit()
+        self.media_changed.emit()
 
     # --- The agent --------------------------------------------------------------------
 
@@ -786,6 +928,32 @@ class BluetoothManager(QObject):
         switches its card from the hands-free profile to A2DP by itself, in about
         0.4 s."""
         self._bus.call(device.path, DEVICE, "ConnectProfile", [A2DP_SINK_UUID], done)
+
+    def control_phone(self, device: str, command: str) -> bool:
+        """Sends `command` (Play, Pause, Next, Previous) to the player of the phone at
+        path `device`; False without one. A command the phone refuses is only logged:
+        the player's status tells what came of it."""
+        if command not in COMMANDS:
+            raise ValueError(f"Not a command of a player: {command}")
+        player = self.phone_player(device)
+        if player is None:
+            return False
+        self._bus.call(player.path, MEDIA_PLAYER, command, [], self._on_phone_done)
+        return True
+
+    def set_phone_volume(self, device: str, volume: int) -> bool:
+        """Sets the phone's volume on its stream, 0 to VOLUME_MAX (AVRCP absolute
+        volume); False while it sends none."""
+        stream = self.phone_stream(device)
+        if stream is None:
+            return False
+        value = self._bus.uint16(max(0, min(VOLUME_MAX, int(volume))))
+        self._bus.set_property(stream.path, MEDIA_TRANSPORT, "Volume", value, self._on_phone_done)
+        return True
+
+    def _on_phone_done(self, reply: Reply) -> None:
+        if not reply.ok:
+            logger.info("The phone did not take a command: %s %s", reply.error, reply.message)
 
     def show_activity(self, text: str) -> None:
         """Tells what is going on (`activity`) for an action of someone else's, such as

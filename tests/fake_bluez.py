@@ -17,6 +17,7 @@ from net.bluetooth import (
     DEVICE,
     MEDIA_TRANSPORT,
 )
+from net.bluetooth_media import MEDIA_CONTROL, MEDIA_PLAYER
 from net.dbus import OBJECT_MANAGER, PROPERTIES, Bus, Reply
 
 HCI0 = "/org/bluez/hci0"
@@ -26,6 +27,17 @@ BOSE = f"{HCI0}/dev_2C_41_A1_07_08_09"
 PHONE = f"{HCI0}/dev_A0_B1_C2_0A_0B_0C"
 UNNAMED = f"{HCI0}/dev_00_11_22_33_44_55"
 SONY_TRANSPORT = f"{SONY}/sep1/fd0"
+PHONE_PLAYER = f"{PHONE}/player0"
+# The tracks the phone's player goes through with Next (and back with Previous).
+TRACKS = [
+    {
+        "Title": "Nachtfahrt",
+        "Artist": "Die Blechbüchsen",
+        "Album": "Funkstille",
+        "Duration": 243000,
+    },
+    {"Title": "Kurzwelle", "Artist": "Die Blechbüchsen", "Album": "Funkstille", "Duration": 198000},
+]
 
 HANDS_FREE_UUID = "0000111e-0000-1000-8000-00805f9b34fb"
 AUDIO_GATEWAY_UUID = "0000111f-0000-1000-8000-00805f9b34fb"
@@ -105,6 +117,15 @@ def pi_objects() -> dict:
     }
 
 
+def _phone_stream_of(interfaces: dict, device: str) -> bool:
+    transport = interfaces.get(MEDIA_TRANSPORT)
+    return (
+        transport is not None
+        and transport["Device"] == device
+        and transport["UUID"] == A2DP_SINK_UUID
+    )
+
+
 def _transport(device: str, uuid: str = A2DP_SOURCE_UUID) -> dict:
     """The properties of a transport of BlueZ: the radio's A2DP stream to `device`."""
     return {"Device": device, "UUID": uuid, "State": "idle", "Codec": 0}
@@ -137,6 +158,7 @@ class FakeBus(Bus):
         self.one_stream = False
         self.drops_without_a2dp: set[str] = set()
         self._transports = 1
+        self._track = 0
 
     @property
     def connected(self) -> bool:
@@ -194,6 +216,15 @@ class FakeBus(Bus):
                 self.objects.pop(removed, None)
                 self.interfaces_removed.emit(removed, [DEVICE])
             return Reply()
+        if interface == MEDIA_PLAYER:
+            if method in ("Play", "Pause"):
+                self._set(path, MEDIA_PLAYER, "Status", "playing" if method == "Play" else "paused")
+            elif method in ("Next", "Previous"):
+                step = 1 if method == "Next" else -1
+                self._track = (self._track + step) % len(TRACKS)
+                self._set(path, MEDIA_PLAYER, "Track", dict(TRACKS[self._track]))
+                self._set(path, MEDIA_PLAYER, "Position", 0)
+            return Reply()
         if interface == DEVICE:
             if method == "Pair":
                 self._set(path, DEVICE, "Paired", True)
@@ -218,7 +249,12 @@ class FakeBus(Bus):
         """The path of the transport of the radio's A2DP stream to `device`."""
         for path, interfaces in self.objects.items():
             transport = interfaces.get(MEDIA_TRANSPORT)
-            if transport is not None and transport["Device"] == device:
+            # Not a phone's stream to the radio (its UUID is the sink's).
+            if (
+                transport is not None
+                and transport["Device"] == device
+                and transport["UUID"] != A2DP_SINK_UUID
+            ):
                 return path
         return None
 
@@ -237,6 +273,46 @@ class FakeBus(Bus):
             del self.objects[path]
             self.interfaces_removed.emit(path, [MEDIA_TRANSPORT])
 
+    def add_phone_player(self, device: str = PHONE, status: str = "paused") -> str:
+        """The phone's player appears (AVRCP connected), with the first track."""
+        path = f"{device}/player0"
+        self._track = 0
+        self.objects[path] = {
+            MEDIA_PLAYER: {
+                "Device": device,
+                "Status": status,
+                "Position": 0,
+                "Track": dict(TRACKS[0]),
+            }
+        }
+        self.objects.setdefault(device, {})[MEDIA_CONTROL] = {"Connected": True, "Player": path}
+        self.interfaces_added.emit(path, deepcopy(self.objects[path]))
+        return path
+
+    def add_phone_stream(
+        self, device: str = PHONE, state: str = "pending", volume: int = 40
+    ) -> str:
+        """The phone starts to send (a transport on the radio's sink side), in aptX HD."""
+        path = f"{device}/fd{self._transports}"
+        self._transports += 1
+        self.objects[path] = {
+            MEDIA_TRANSPORT: {
+                "Device": device,
+                "UUID": A2DP_SINK_UUID,
+                "Codec": 255,
+                "Configuration": bytes([0xD7, 0, 0, 0, 0x24, 0, 0x12, 0, 0, 0, 0]),
+                "State": state,
+                "Volume": volume,
+            }
+        }
+        self.interfaces_added.emit(path, deepcopy(self.objects[path]))
+        return path
+
+    def end_phone_stream(self, device: str = PHONE) -> None:
+        for path in [p for p, i in self.objects.items() if _phone_stream_of(i, device)]:
+            del self.objects[path]
+            self.interfaces_removed.emit(path, [MEDIA_TRANSPORT])
+
     def _takes_audio(self, device: str) -> bool:
         uuids = self.objects.get(device, {}).get(DEVICE, {}).get("UUIDs", [])
         return A2DP_SINK_UUID in (u.lower() for u in uuids)
@@ -244,8 +320,11 @@ class FakeBus(Bus):
     def _stream_free(self, device: str) -> bool:
         if not self.one_stream:
             return True
+        # A phone's stream to the radio takes the sink's endpoint, not the source's.
         holders = {
-            t[MEDIA_TRANSPORT]["Device"] for t in self.objects.values() if MEDIA_TRANSPORT in t
+            t[MEDIA_TRANSPORT]["Device"]
+            for t in self.objects.values()
+            if MEDIA_TRANSPORT in t and t[MEDIA_TRANSPORT]["UUID"] != A2DP_SINK_UUID
         }
         return not holders - {device}
 

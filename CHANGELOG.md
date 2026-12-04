@@ -7,6 +7,20 @@ All notable changes to the radio. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Touch UI: A phone paired over Bluetooth plays to the radio, through its volume,
+  equalizer and output
+- Touch UI: While a phone plays, the radio page shows the phone with title, artist,
+  album and progress, and its buttons pause, play and skip on the phone
+- Touch UI: While a phone plays, the volume slider is the phone's own volume and follows
+  its keys; the station keeps its volume
+- Touch UI: A phone that starts to play takes over; choosing a station, the chip on the
+  radio page or the phone disconnecting gives the station back
+- Touch UI: Announcements and emergency warnings pause the phone, which plays on
+  afterwards
+- install.sh: A phone's audio goes to the radio instead of straight to the loudspeaker
+
 ## [1.6.1] - 2026-11-20
 
 ### Changed

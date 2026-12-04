@@ -82,6 +82,7 @@ from dsp.pipeline import CarouselObject, DataComponentStatus, DspWorker
 from dsp.signal_capture import CAPTURE_FRAMES
 from i18n import exception_text, format_date, join, tr, tr_plural
 from net.bluetooth import BluetoothManager, Device
+from net.bluetooth_media import VOLUME_MAX as PHONE_VOLUME_MAX
 from net.mqtt import MqttBridge
 from net.ntrip import NtripCaster, RtcmRelay
 from net.radio_state import RadioStateModel
@@ -117,6 +118,7 @@ from sdr.rtl_tcp import RtlTcpSettings
 from sdr.scanner import ChannelScanner
 from sdr.worker import RspDuoWorker, RtlSdrWorker, RtlTcpWorker
 from ui.notifications import NotificationCenter
+from ui.phone_source import ALERT, ANNOUNCEMENT, RECORDING, PhoneSource, PhoneState
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +163,10 @@ _SETTINGS_OUTPUT_VOLUMES = "audio/volumes"
 # the stream for a moment (some 0.2 s after connecting).
 BLUETOOTH_MOVES = 3
 BLUETOOTH_RETRY_MS = 1000
+# What a phone reports of its volume this long after the radio set it is taken as
+# the answer to that: a phone with fewer steps answers with its nearest, and while a
+# finger drags the slider the answers lag behind; the slider must not jump under it.
+PHONE_VOLUME_SETTLE_S = 0.5
 # The equalizer (see `ReceiverController.equalizer_state`): per station or not, the one
 # of all stations and those of single stations, each as JSON of `EqualizerState.to_dict`,
 # the latter by SId in hex ({"D220": {...}}).
@@ -534,6 +540,9 @@ class ReceiverController(QObject):
     _audio_stop_requested = pyqtSignal()
     _audio_output_set = pyqtSignal(object)  # the id of the device (bytes), None = default
     _audio_held = pyqtSignal(bool)  # silent while the Bluetooth audio moves
+    # The input to play in place of the station (a phone), by the start of its name;
+    # None for the station (`ui.phone_source`).
+    _audio_input_set = pyqtSignal(object)
     # To the recorder (`recording.recorder.TitleRecorder`), in its own thread likewise.
     _recorder_directory_set = pyqtSignal(object)  # Path, None = none
     _recorder_ring_size_set = pyqtSignal(int)
@@ -618,6 +627,9 @@ class ReceiverController(QObject):
     # An emergency warning plays, as an `AlertPlayback`, again whenever its label or text
     # comes; None once it is over.
     alert_changed = pyqtSignal(object)
+    # The phone playing to the radio over Bluetooth, its player, or the source changed
+    # (`phone_state`).
+    phone_changed = pyqtSignal()
     # Compute demand of the signal processing as a fraction of real time, the share of
     # real time its thread spent waiting in that (for the GIL above all, see
     # `DspWorker._report_load`), and the CPU load of the whole program in cores;
@@ -737,6 +749,19 @@ class ReceiverController(QObject):
         # default); how often A2DP was to go to each device (`BLUETOOTH_MOVES`).
         self._bluetooth: BluetoothManager | None = None
         self._bluetooth_route: BluetoothRoute | None = None
+        # Station or phone (`ui.phone_source`), where the radio is the one program
+        # playing and a surface manages Bluetooth; and whether an announcement for the
+        # selected service runs, which interrupts the phone while switching is on.
+        self._phone_source: PhoneSource | None = None
+        self._announcement_running = False
+        # The phone's volume (0 to PHONE_VOLUME_MAX) as last reported, kept while it
+        # sends no stream; one set while there was none, to set with its next stream;
+        # and whether the slider was the phone's at the last look.
+        self._phone_volume: int | None = None
+        self._phone_volume_pending: int | None = None
+        self._phone_volume_shown = False
+        # When the radio set the phone's volume last (`PHONE_VOLUME_SETTLE_S`).
+        self._phone_volume_set_at = float("-inf")
         self._bluetooth_output: str | None = None
         self._bluetooth_moves: dict[str, int] = {}
         # The devices that held A2DP at the last look, and those a move of the radio's
@@ -937,6 +962,7 @@ class ReceiverController(QObject):
         self._audio_stop_requested.connect(self._audio_player.stop)
         self._audio_output_set.connect(self._audio_player.set_output)
         self._audio_held.connect(self._audio_player.set_held)
+        self._audio_input_set.connect(self._audio_player.play_input)
         self._audio_player.output_changed.connect(self._on_audio_output_in_use)
         self._playback_requested.connect(self._audio_player.play)
         self._playback_paused.connect(self._audio_player.pause)
@@ -1235,8 +1261,31 @@ class ReceiverController(QObject):
     @property
     def volume_percent(self) -> int:
         """The slider position, even in decibels (`audio.volume`); while an emergency
-        warning plays the level it plays at."""
+        warning plays the level it plays at; while a phone is the source its own volume,
+        even over its range (`_phone_volume_mode`)."""
+        if self._phone_volume_mode:
+            return self._phone_percent()
         return self._level_percent
+
+    @property
+    def _phone_volume_mode(self) -> bool:
+        """Whether the slider is the phone's: it is the source and heard. Each source has
+        a volume of its own. The phone's is the volume it sets on its stream (AVRCP
+        absolute volume, which follows its keys); PipeWire applies it to the input the
+        radio reads, so the player adds only the "Maximum volume"."""
+        phone = self._phone_source
+        return (
+            phone is not None
+            and phone.active
+            and not phone.interrupted
+            and self._alert_volume is None
+        )
+
+    def _phone_percent(self) -> int:
+        volume = self._phone_volume
+        if volume is None:
+            return self._level_percent  # not reported yet
+        return round(100 * volume / PHONE_VOLUME_MAX)
 
     @property
     def _level_percent(self) -> int:
@@ -1252,6 +1301,11 @@ class ReceiverController(QObject):
         """The gain of the audio output in dB; None while the slider is at 0 %. For an
         output with a volume of its own the nominal value of its share on the cubic
         scale (`audio.volume.db_of_share`); what the device makes of it is its own."""
+        if self._phone_volume_mode:
+            # Nominal: the cubic share PipeWire applies, below the maximum.
+            share = self._phone_percent() / 100
+            ceiling = 10.0 ** (self._volume_ceiling_db / 20.0)
+            return db_of_share(share * ceiling ** (1 / 3))
         if self._output_has_own_volume():
             return db_of_share(device_share(self._level_percent, self._volume_ceiling_db))
         return volume_db(self._level_percent, self._volume_ceiling_db)
@@ -1261,6 +1315,8 @@ class ReceiverController(QObject):
         """The volume of an output with a volume of its own (a Bluetooth device the
         system sets) as the share of its range in percent, what the surfaces show in
         place of decibels (`volume_text`); None for every other output."""
+        if self._phone_volume_mode:
+            return self._phone_percent()
         if not self._output_has_own_volume():
             return None
         return round(100.0 * device_share(self._level_percent, self._volume_ceiling_db))
@@ -1489,7 +1545,10 @@ class ReceiverController(QObject):
 
     def set_volume_percent(self, percent: int) -> None:
         """Sets the slider; while an emergency warning plays, the level of the warning,
-        for as long as it plays."""
+        for as long as it plays; while a phone is the source, its volume."""
+        if self._phone_volume_mode:
+            self._set_phone_volume(round(_clamp(percent, 0, 100) * PHONE_VOLUME_MAX / 100))
+            return
         if self._alert_volume is not None:
             self._alert_volume = _clamp(percent, 0, 100)
             self._apply_volume()
@@ -1537,6 +1596,113 @@ class ReceiverController(QObject):
         bluetooth.changed.connect(self._route_bluetooth)
         bluetooth.device_connected.connect(self._on_bluetooth_connected)
         self._route_bluetooth()
+        # A phone playing to the radio (`ui.phone_source`): only here, where the system
+        # makes its stream an input for the radio (`pi/50-dab-radio-bluetooth.conf`)
+        # rather than playing it itself.
+        phone = PhoneSource(bluetooth, self)
+        self._phone_source = phone
+        phone.input_wanted.connect(self._audio_input_set)
+        phone.took_over.connect(self._on_phone_took_over)
+        phone.changed.connect(self._on_phone_changed)
+        for signal in (
+            self.alert_changed,
+            self.announcement_visit_changed,
+            self.announcement_switching_changed,
+            self.playback_changed,
+        ):
+            signal.connect(self._update_phone_interruptions)
+        self._update_phone_interruptions()
+        phone.start()
+
+    # --- A phone as the source ------------------------------------------------------------
+
+    @property
+    def phone_state(self) -> PhoneState | None:
+        """The phone playing to the radio, or the one connected last; None without one
+        (or where the radio does not take a phone's audio: without `system_volume`)."""
+        return None if self._phone_source is None else self._phone_source.state
+
+    def select_phone(self) -> None:
+        """The phone becomes the source and plays; a recording playing ends."""
+        if self._phone_source is None:
+            return
+        self.stop_playback()
+        self._update_phone_interruptions()
+        self._phone_source.select()
+
+    def leave_phone(self) -> None:
+        """Back to the station; the phone is paused."""
+        if self._phone_source is not None:
+            self._phone_source.leave()
+
+    def toggle_phone(self) -> None:
+        if self._phone_source is not None:
+            self._phone_source.toggle()
+
+    def next_phone_track(self) -> None:
+        if self._phone_source is not None:
+            self._phone_source.next_track()
+
+    def previous_phone_track(self) -> None:
+        if self._phone_source is not None:
+            self._phone_source.previous_track()
+
+    def _on_phone_changed(self) -> None:
+        """The phone, its player or stream, or the source changed: the slider follows
+        the phone's volume, and switches between the volumes of the sources."""
+        state = self.phone_state
+        stream = None if state is None else state.stream
+        before = self.volume_percent
+        if stream is not None:
+            pending = self._phone_volume_pending
+            settling = time.monotonic() - self._phone_volume_set_at < PHONE_VOLUME_SETTLE_S
+            if pending is not None:
+                self._phone_volume_pending = None
+                if stream.volume != pending:
+                    self._bluetooth.set_phone_volume(stream.device, pending)
+                    self._phone_volume_set_at = time.monotonic()
+            elif stream.volume is not None and not settling:
+                self._phone_volume = stream.volume
+        elif state is None:
+            self._phone_volume = None
+        shown = self._phone_volume_mode
+        if shown != self._phone_volume_shown:
+            self._phone_volume_shown = shown
+            self._apply_volume()  # the player between the two levels
+        elif self.volume_percent != before:
+            self.volume_changed.emit()
+        self.phone_changed.emit()
+
+    def _set_phone_volume(self, volume: int) -> None:
+        """Sets the phone's volume on its stream; without one, with the next."""
+        self._phone_volume = volume
+        self._phone_volume_set_at = time.monotonic()
+        state = self.phone_state
+        bluetooth = self._bluetooth
+        if state is None or bluetooth is None or not bluetooth.set_phone_volume(state.path, volume):
+            self._phone_volume_pending = volume
+        self.volume_changed.emit()
+
+    def _on_phone_took_over(self) -> None:
+        """The phone started to play by itself: the latest wish counts, a recording
+        playing ends."""
+        self.stop_playback()
+        self._update_phone_interruptions()
+
+    def _update_phone_interruptions(self, *_args: object) -> None:
+        """What interrupts the phone: a warning, an announcement for the selected service
+        while switching is on (here or in another ensemble), a recording played."""
+        phone = self._phone_source
+        if phone is None:
+            return
+        reasons = set()
+        if self._alert is not None:
+            reasons.add(ALERT)
+        if self._visit is not None or (self._announcement_switching and self._announcement_running):
+            reasons.add(ANNOUNCEMENT)
+        if self._playback_source_id is not None:
+            reasons.add(RECORDING)
+        phone.set_interruptions(frozenset(reasons))
 
     def connect_bluetooth(self, device: Device) -> None:
         """Connects a paired device for the surface. One that takes audio gets A2DP, from
@@ -1775,8 +1941,17 @@ class ReceiverController(QObject):
     def _volume_gain(self) -> float:
         """The factor for the player where it attenuates: the slider's gain, for an
         output with a volume of its own the nominal one of its share."""
-        db = self.volume_db
+        level = self._output_level_percent()
+        if self._output_has_own_volume():
+            db = db_of_share(device_share(level, self._volume_ceiling_db))
+        else:
+            db = volume_db(level, self._volume_ceiling_db)
         return 0.0 if db is None else 10.0 ** (db / 20.0)
+
+    def _output_level_percent(self) -> int:
+        """Where the output stands on the slider's scale: while a phone is the source at
+        the top, the "Maximum volume", for the phone's own volume comes before it."""
+        return 100 if self._phone_volume_mode else self._level_percent
 
     def _output_has_own_volume(self) -> bool:
         """Whether the output in use has a volume of its own that the system sets for
@@ -1788,9 +1963,10 @@ class ReceiverController(QObject):
     def _system_raw(self) -> int:
         """The level for the sink in pactl's raw scale: the share of its own range for
         an output that has one, else the gain in dB."""
+        level = self._output_level_percent()
         if self._output_has_own_volume():
-            return raw_of_share(device_share(self._level_percent, self._volume_ceiling_db))
-        return raw_volume(volume_db(self._level_percent, self._volume_ceiling_db))
+            return raw_of_share(device_share(level, self._volume_ceiling_db))
+        return raw_volume(volume_db(level, self._volume_ceiling_db))
 
     def _pin_system_volume(self, sink: str) -> None:
         """Sets a sink the radio does not leave the level to at 100 %: the player
@@ -2387,10 +2563,11 @@ class ReceiverController(QObject):
 
     def _restore_selected_service(self) -> None:
         """Selects the service of the last session again if the stored list of the
-        channel carries it, so that it is decoded right after the start."""
+        channel carries it, so that it is decoded right after the start. Not as a choice
+        of the listener: a phone already playing stays the source."""
         sid = self._stored(_SETTINGS_SERVICE, -1)  # SIds are never negative
         if any(listed == sid for listed, _ in self._list_services):
-            self.select_service(sid)
+            self._select_service(sid)
 
     # --- Tuning -----------------------------------------------------------------------
 
@@ -2905,7 +3082,9 @@ class ReceiverController(QObject):
     # --- Services ---------------------------------------------------------------------
 
     def select_service(self, sid: int) -> None:
-        """Decodes the service with this SId; before reception, as soon as it starts."""
+        """Decodes the service with this SId; before reception, as soon as it starts. A
+        phone playing gives way to it."""
+        self.leave_phone()
         self._stay_from_visit()
         self._select_service(sid)
 
@@ -2929,6 +3108,7 @@ class ReceiverController(QObject):
             return
         if channel != self._channel and (channel is None or channel not in BAND_III_CHANNELS):
             return
+        self.leave_phone()
         self._stay_from_visit()
         self._play(channel, sid)
 
@@ -3046,6 +3226,10 @@ class ReceiverController(QObject):
             source = self._oe_source_label(status)
         self.announcement_changed.emit(status, source)
         self._follow_announcements(status)
+        running = status is not None and status.active is not None
+        if running != self._announcement_running:
+            self._announcement_running = running
+            self._update_phone_interruptions()
 
     # --- Emergency warnings -------------------------------------------------------------
 

@@ -25,10 +25,11 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PyQt6.QtCore import QByteArray, QObject, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QByteArray, QMetaType, QObject, pyqtSignal, pyqtSlot
 
 try:
     from PyQt6.QtDBus import (
+        QDBusArgument,
         QDBusConnection,
         QDBusMessage,
         QDBusObjectPath,
@@ -145,6 +146,12 @@ class Bus(QObject):
         """`path` typed as a D-Bus object path, where the API wants one."""
         return path
 
+    @staticmethod
+    def uint16(value: int) -> object:
+        """`value` typed as an unsigned 16-bit integer (`q`), where the API wants one: a
+        Python int goes out as `i`, and BlueZ refuses a property of another type."""
+        return value
+
 
 class QtBus(Bus):
     """The system bus through QtDBus, for the objects of `service`. Replies and signals
@@ -204,6 +211,10 @@ class QtBus(Bus):
     @staticmethod
     def object_path(path: str) -> object:
         return QDBusObjectPath(path)
+
+    @staticmethod
+    def uint16(value: int) -> object:
+        return QDBusArgument(value, QMetaType.Type.UShort.value)
 
     def call(self, path: str, interface: str, method: str, arguments: list, done: Done) -> None:
         if self._bus is None:

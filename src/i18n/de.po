@@ -2,7 +2,7 @@
 # Brought up to date by src/i18n/update_catalogs.py.
 msgid ""
 msgstr ""
-"Project-Id-Version: dab-radio 1.6.0\n"
+"Project-Id-Version: dab-radio 1.6.1\n"
 "Report-Msgid-Bugs-To: EMAIL@ADDRESS\n"
 "POT-Creation-Date: 2026-10-10 16:51+0000\n"
 "PO-Revision-Date: 2026-10-10 16:51+0000\n"
@@ -97,6 +97,10 @@ msgstr "Aufnahme wird abgespielt"
 #: src/audio/player.py
 msgid "Back to the station"
 msgstr "Zurück zum Sender"
+
+#: src/audio/player.py
+msgid "Playing from the phone"
+msgstr "Spielt vom Smartphone"
 
 #: src/audio/player.py
 #, python-brace-format
@@ -8646,6 +8650,23 @@ msgstr "Bereich {low} bis {high}{unit}"
 msgid "Switch on"
 msgstr "Einschalten"
 
+#: src/ui/touch/phone_view.py
+msgid "Paused"
+msgstr "Pausiert"
+
+#: src/ui/touch/phone_view.py
+msgid "Smartphone"
+msgstr "Smartphone"
+
+#: src/ui/touch/phone_view.py
+#, python-brace-format
+msgid "Bluetooth · {codec}"
+msgstr "Bluetooth · {codec}"
+
+#: src/ui/touch/phone_view.py
+msgid "Playing"
+msgstr "Spielt"
+
 #: src/ui/touch/qr_sheet.py
 msgid "Close"
 msgstr "Schließen"
@@ -8738,6 +8759,16 @@ msgstr "Alle Sender"
 #: src/ui/touch/radio_page.py
 msgid "Tap a station on the “Stations” page."
 msgstr "Auf der Seite „Sender“ einen Sender antippen."
+
+#: src/ui/touch/radio_page.py
+#, python-brace-format
+msgid "In the background: {station} · announcements on"
+msgstr "Im Hintergrund: {station} · Durchsagen an"
+
+#: src/ui/touch/radio_page.py
+#, python-brace-format
+msgid "In the background: {station}"
+msgstr "Im Hintergrund: {station}"
 
 #: src/ui/touch/radio_page.py
 msgid "No reception"

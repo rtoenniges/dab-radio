@@ -1,7 +1,9 @@
 """Decoding and playback of the audio of DAB+ (AAC) and DAB (MP2) through QtMultimedia,
 through the equalizer (`audio.equalizer`) on the way; and of a recording in place of the
 live audio (`AudioPlayer.play`, `recording.playback`), through the same decoders and
-the same path, so that volume, equalizer, output and spectrum hold for it alike."""
+the same path, so that volume, equalizer, output and spectrum hold for it alike. A phone
+playing to the radio over Bluetooth comes in as an input of the system, decoded already
+(`AudioPlayer.play_input`), and takes the same path from the equalizer on."""
 
 from __future__ import annotations
 
@@ -10,7 +12,14 @@ import time
 
 import numpy as np
 from PyQt6.QtCore import QIODevice, QObject, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtMultimedia import QAudio, QAudioDevice, QAudioFormat, QAudioSink, QMediaDevices
+from PyQt6.QtMultimedia import (
+    QAudio,
+    QAudioDevice,
+    QAudioFormat,
+    QAudioSink,
+    QAudioSource,
+    QMediaDevices,
+)
 
 from audio.aac import AacDecoder, AacDecoderError
 from audio.equalizer import Equalizer, EqualizerSettings, warm_up
@@ -86,6 +95,25 @@ BUFFER_REPORT_INTERVAL_S = 0.5
 # A recording whose sound card has not started this long after `play` is reported
 # in the log, with what the player knows: the way to find out why it stays silent.
 PLAYBACK_START_WARNING_S = 3.0
+
+# The input of a phone (`play_input`) comes evenly, a few milliseconds at a time: a small
+# reserve bridges it, and all of it is delay between the phone and the loudspeaker (a
+# video on the phone runs ahead by as much). The reserve builds up anew whenever the
+# input pauses, so that its start does not stutter either.
+INPUT_PREBUFFER_SECONDS = 0.15
+INPUT_MAX_QUEUED_SECONDS = 0.4
+# What the input is read as; the system converts whatever the phone sends.
+INPUT_SAMPLE_RATE = 48_000
+INPUT_CHANNELS = 2
+# The buffer of the input itself; it is read at every refill and as data arrive.
+INPUT_BUFFER_SECONDS = 0.2
+# The input appears only once the phone sends and goes again when it has stopped for a
+# while: until it is there it is looked for every so many refills (0.2 s).
+INPUT_SEARCH_FLUSHES = 10
+# An input open that has delivered nothing for this long is opened anew when asked for
+# again (`play_input`): the phone may have stopped and started anew, and its input with
+# it, while the reading of the old one went on without a word.
+INPUT_STALL_SECONDS = 1.0
 
 
 class AudioPlayer(QObject):
@@ -171,6 +199,15 @@ class AudioPlayer(QObject):
         self._source_failed = 0
         self._source_silent = 0
         self._source_warned = False
+        # The input played in place of the live audio (`play_input`): the start of its
+        # id, the reading of it once found, what was read last (a part of a frame left
+        # over) and when, and whether the reserve is building up anew.
+        self._input_prefix: str | None = None
+        self._input: QAudioSource | None = None
+        self._input_device: QIODevice | None = None
+        self._input_rest = b""
+        self._input_read_at = 0.0
+        self._input_refill = True
 
     @pyqtSlot()
     def start(self) -> None:
@@ -193,8 +230,13 @@ class AudioPlayer(QObject):
         """Ends playback and releases the sound card: the station changes, or the radio
         ends. The refill timer keeps running: `start` comes once, with the thread, and
         with the timer stopped a recording played back (`play`) would starve after its
-        first fill, since only the superframes refill otherwise."""
+        first fill, since only the superframes refill otherwise. The input of a phone
+        playing in place of the station plays on (`play_input`)."""
         self._drop_source()
+        if self._input_prefix is not None:
+            self._close_decoder()
+            self._audio_format = None
+            return
         self._teardown_sink()
         self._close_decoder()
         self._buffer.clear()
@@ -272,8 +314,8 @@ class AudioPlayer(QObject):
         before every burst. With silence at the gap the time axis stands still and the
         reserve is preserved.
         """
-        if self._source is not None:
-            return  # a recording plays instead; the live audio is dropped undecoded
+        if self._source is not None or self._input_prefix is not None:
+            return  # a recording or a phone plays instead; the live audio is dropped
         if result.audio_format is None or not result.sync_ok:
             self._conceal(SUPERFRAME_SECONDS)
             self._flush()
@@ -315,8 +357,8 @@ class AudioPlayer(QObject):
         allocation may be corrupted, and a decoder working from a wrong allocation
         produces loud artefacts rather than just noise.
         """
-        if self._source is not None:
-            return  # a recording plays instead
+        if self._source is not None or self._input_prefix is not None:
+            return  # a recording or a phone plays instead
         if not result.sync_ok or not result.crc_ok:
             self._conceal(result.audio_format.duration_seconds)
             self._flush()
@@ -386,6 +428,7 @@ class AudioPlayer(QObject):
         The decoder is made anew for the recording's format, the sound card too, as at a
         change of station; `stop_playback`, the end of the recording or `stop` give the
         live audio back."""
+        self._end_input()
         self._source = audio
         self._paused = False
         self._source_started_at = time.monotonic()
@@ -446,6 +489,136 @@ class AudioPlayer(QObject):
         Holds for the next `play` as well; the end of a playback forgets it."""
         self._stop_seconds = None if stop < 0 else stop
         self._back_to = max(0.0, back_to)
+
+    # --- The input of a phone in place of the live audio -------------------------------
+
+    @pyqtSlot(object)
+    def play_input(self, prefix: object) -> None:
+        """Plays the input of the system whose id begins with `prefix` (a phone playing
+        to the radio over Bluetooth, `net.bluetooth_media`) in place of the live audio,
+        which is dropped undecoded meanwhile; None gives the live audio back, decoder
+        and sound card made anew with the next superframe as after a change of station.
+
+        The input appears only once the phone sends and goes when it has stopped: it is
+        looked for every `INPUT_SEARCH_FLUSHES` refills until it is there. Asked for
+        again, an input that has delivered nothing for `INPUT_STALL_SECONDS` is opened
+        anew, for the phone may have started a new one meanwhile."""
+        wanted = str(prefix) if prefix else None
+        if wanted is None:
+            if self._input_prefix is not None:
+                self._end_input()
+                self.status_changed.emit(tr("Back to the station"))
+            return
+        if wanted == self._input_prefix:
+            if self._input is not None and _clock() - self._input_read_at >= INPUT_STALL_SECONDS:
+                logger.info("The input of the phone delivers nothing; it is opened anew")
+                self._close_input()
+            if self._input is None:
+                self._open_input()
+            return
+        self._drop_source()
+        self._end_input()
+        self._close_decoder()
+        self._teardown_sink()
+        self._buffer.clear()
+        self._audio_format = None
+        self._level_pending = np.empty((0, 0), dtype=np.int16)
+        self._equalizer.reset()
+        if self._spectrum is not None:
+            self._spectrum.reset()
+        self._input_prefix = wanted
+        self._bytes_per_second = INPUT_SAMPLE_RATE * INPUT_CHANNELS * 2
+        self.format_changed.emit(None)
+        self.status_changed.emit(tr("Playing from the phone"))
+        logger.info("Playing the input %s… in place of the station", wanted)
+        self._open_input()
+
+    def _open_input(self) -> None:
+        """Opens the input asked for, if it is there by now."""
+        prefix = self._input_prefix
+        assert prefix is not None
+        device = next(
+            (
+                d
+                for d in _audio_inputs()
+                if bytes(d.id()).decode(errors="replace").startswith(prefix)
+            ),
+            None,
+        )
+        if device is None:
+            return
+        audio_format = QAudioFormat()
+        audio_format.setSampleRate(INPUT_SAMPLE_RATE)
+        audio_format.setChannelCount(INPUT_CHANNELS)
+        audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        source = QAudioSource(device, audio_format, self)
+        source.setBufferSize(int(INPUT_BUFFER_SECONDS * self._bytes_per_second))
+        reading = source.start()
+        if reading is None:
+            logger.warning("Could not read %s", device.description())
+            source.deleteLater()
+            return
+        self._input = source
+        self._input_device = reading
+        self._input_rest = b""
+        self._input_read_at = _clock()
+        self._input_refill = True
+        reading.readyRead.connect(self._read_input)
+        source.stateChanged.connect(self._on_input_state_changed)
+        logger.info("Reading %s", device.description())
+
+    def _read_input(self) -> None:
+        """Takes what the input has, whole frames only (the rest waits for the next)."""
+        reading = self._input_device
+        if reading is None:
+            return
+        data = self._input_rest + bytes(reading.readAll())
+        if not data:
+            return
+        frame = 2 * INPUT_CHANNELS
+        whole = len(data) // frame * frame
+        self._input_rest = data[whole:]
+        if whole:
+            self._input_read_at = _clock()
+            self._append(np.frombuffer(data[:whole], dtype=np.int16))
+
+    def _on_input_state_changed(self, state: QAudio.State) -> None:
+        """An input that stopped by itself (its phone went) is closed and looked for
+        again."""
+        source = self._input
+        if source is None or state != QAudio.State.StoppedState:
+            return
+        if source.error() != QAudio.Error.NoError:
+            logger.info("The input of the phone ended (%s)", source.error().name)
+            self._close_input()
+
+    def _close_input(self) -> None:
+        if self._input is not None:
+            self._input.stateChanged.disconnect(self._on_input_state_changed)
+            self._input.stop()
+            self._input.deleteLater()
+        self._input = None
+        self._input_device = None
+        self._input_rest = b""
+
+    def _end_input(self) -> None:
+        """Back from the input to the live audio (or to a recording)."""
+        if self._input_prefix is None:
+            return
+        logger.info("The input %s… ends", self._input_prefix)
+        self._close_input()
+        self._input_prefix = None
+        self._teardown_sink()
+        self._buffer.clear()
+        self._level_pending = np.empty((0, 0), dtype=np.int16)
+
+    def _pcm_format(self) -> tuple[int, int]:
+        """Sample rate and channels of the audio queued: the input's while it plays,
+        else the decoder's."""
+        if self._input_prefix is not None:
+            return INPUT_SAMPLE_RATE, INPUT_CHANNELS
+        assert self._decoder is not None
+        return self._decoder.sample_rate, self._decoder.channels
 
     def _source_end(self) -> int:
         """The unit the recording playing stops before."""
@@ -562,11 +735,11 @@ class AudioPlayer(QObject):
         )
 
     def _append(self, pcm: np.ndarray) -> None:
-        # The data rate hangs on the DECODER, not on the sound card: otherwise it
-        # would be unknown while the output is muted and the delay cap (below) would
-        # not take effect, so the buffer would grow without bound.
-        self._bytes_per_second = self._decoder.sample_rate * self._decoder.channels * 2
-        sample_rate, channels = self._decoder.sample_rate, self._decoder.channels
+        # The data rate hangs on the DECODER (or the input), not on the sound card:
+        # otherwise it would be unknown while the output is muted and the delay cap
+        # (below) would not take effect, so the buffer would grow without bound.
+        sample_rate, channels = self._pcm_format()
+        self._bytes_per_second = sample_rate * channels * 2
         if self._spectrum is not None:
             for centres, levels in self._spectrum.add(pcm, channels, sample_rate):
                 self.spectrum_ready.emit(centres, levels)
@@ -581,7 +754,7 @@ class AudioPlayer(QObject):
         # know before the first access unit. The sound card is therefore set up here
         # and not already from the superframe header.
         if self._sink is None:
-            self._setup_sink(self._decoder.sample_rate, self._decoder.channels)
+            self._setup_sink(sample_rate, channels)
         self._buffer.extend(pcm.tobytes())
 
         # Drop the oldest first so that the delay stays capped. The yardstick is the
@@ -591,7 +764,8 @@ class AudioPlayer(QObject):
         # or swaps the channels, and the sound card plays loud noise until another cut
         # happens to shift them back. rtl_tcp over Wi-Fi delivers in bursts and so
         # builds backlogs often.
-        excess = self._queued_seconds() - MAX_QUEUED_SECONDS
+        limit = MAX_QUEUED_SECONDS if self._input_prefix is None else INPUT_MAX_QUEUED_SECONDS
+        excess = self._queued_seconds() - limit
         if excess > 0 and self._bytes_per_second:
             frame = 2 * channels
             drop = min(len(self._buffer), int(excess * self._bytes_per_second)) // frame * frame
@@ -606,7 +780,7 @@ class AudioPlayer(QObject):
     def _emit_level(self, pcm: np.ndarray) -> None:
         """Reports the peak level per channel (dBFS) for the level display, one reading
         per `LEVEL_INTERVAL_SECONDS` of decoded audio."""
-        channels = self._decoder.channels
+        sample_rate, channels = self._pcm_format()
         if channels == 0 or len(pcm) < channels:
             return
         frames = pcm[: len(pcm) // channels * channels].reshape(-1, channels)
@@ -616,7 +790,7 @@ class AudioPlayer(QObject):
             self._level_pending = np.empty((0, channels), dtype=np.int16)
         pending = np.concatenate([self._level_pending, frames])
 
-        window = max(1, int(LEVEL_INTERVAL_SECONDS * self._decoder.sample_rate))
+        window = max(1, int(LEVEL_INTERVAL_SECONDS * sample_rate))
         complete = len(pending) // window * window
         for start in range(0, complete, window):
             block = pending[start : start + window]
@@ -743,7 +917,12 @@ class AudioPlayer(QObject):
         # audible dropout. This is the only reliable place to detect that: the
         # intermediate buffer here is empty in normal operation anyway, because
         # everything is passed on to the sink immediately.
-        if state == QAudio.State.IdleState and self._playing and not self._source_exhausted():
+        if (
+            state == QAudio.State.IdleState
+            and self._playing
+            and not self._source_exhausted()
+            and self._input_prefix is None  # a phone pausing is no dropout
+        ):
             self._underruns += 1
             self.status_changed.emit(
                 tr("Dropout (buffer ran dry), {count} so far").format(count=self._underruns)
@@ -761,6 +940,12 @@ class AudioPlayer(QObject):
             self._pull()
             self._report_playback()
             self._warn_if_silent()
+        if self._input_prefix is not None:
+            if self._input is None and self._flushes % INPUT_SEARCH_FLUSHES == 0:
+                self._open_input()
+            self._read_input()
+            if not self._refill_input():
+                return
         if self._sink is None or self._bytes_per_second == 0:
             return
 
@@ -769,7 +954,8 @@ class AudioPlayer(QObject):
             # Only start once enough reserve has built up (see PREBUFFER_SECONDS),
             # otherwise the beginning stutters; the rest of a recording, however short,
             # plays. Not while a recording is paused before it even started.
-            if (buffered < PREBUFFER_SECONDS and not self._source_exhausted()) or self._paused:
+            prebuffer = PREBUFFER_SECONDS if self._input_prefix is None else INPUT_PREBUFFER_SECONDS
+            if (buffered < prebuffer and not self._source_exhausted()) or self._paused:
                 self._report_buffer(buffered)
                 return
             self._device = self._sink.start()
@@ -797,6 +983,20 @@ class AudioPlayer(QObject):
                 self._halt()
             else:
                 self._leave_playback(tr_noop("Recording ended, back to the station"))
+
+    def _refill_input(self) -> bool:
+        """Whether the sound card may take the input's audio now: not while the reserve
+        builds up anew after the input ran dry (it paused), lest its start stutter."""
+        if self._sink is None or not self._playing:
+            return True  # the start waits for its reserve anyway
+        if self._queued_seconds() <= 0:
+            self._input_refill = True
+        if self._input_refill:
+            if len(self._buffer) < INPUT_PREBUFFER_SECONDS * self._bytes_per_second:
+                self._taken_at = _clock()  # nothing for the sound card meanwhile
+                return False
+            self._input_refill = False
+        return True
 
     def _report_buffer(self, seconds: float, force: bool = False) -> None:
         """What is queued ahead and the dropouts so far: at most every
@@ -858,6 +1058,11 @@ class AudioPlayer(QObject):
         if self._decoder is not None:
             self._decoder.close()
             self._decoder = None
+
+
+def _audio_inputs() -> list[QAudioDevice]:
+    """The inputs of the system (a phone playing to the radio is one)."""
+    return QMediaDevices.audioInputs()
 
 
 def _default_output_id() -> bytes | None:
