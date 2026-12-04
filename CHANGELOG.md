@@ -7,6 +7,8 @@ All notable changes to the radio. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-04
+
 ### Added
 
 - Touch UI: A phone paired over Bluetooth plays to the radio, through its volume,
@@ -181,7 +183,8 @@ The first public release.
 - Desktop: Window for signal analysis
 - Languages: English and German
 
-[Unreleased]: https://github.com/rtoenniges/dab-radio/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/rtoenniges/dab-radio/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/rtoenniges/dab-radio/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/rtoenniges/dab-radio/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/rtoenniges/dab-radio/compare/v1.5.3...v1.6.0
 [1.5.3]: https://github.com/rtoenniges/dab-radio/compare/v1.5.2...v1.5.3
