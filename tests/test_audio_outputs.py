@@ -119,6 +119,22 @@ def test_the_outputs_of_the_system_are_listed_with_the_default_marked(media_devi
     ]
 
 
+PHONE_SINK_DEVICE = _FakeDevice(b"dab_radio_phone", "Phone (DAB+ radio)")
+
+
+def test_the_sink_of_the_phone_is_no_output(media_devices):
+    media_devices.change([SPEAKER, PHONE_SINK_DEVICE], SPEAKER)
+    assert [o.id for o in audio_outputs()] == [SPEAKER.id().decode()]
+
+
+def test_the_player_never_plays_into_the_sink_of_the_phone(media_devices):
+    audio_player = AudioPlayer()
+    media_devices.change([PHONE_SINK_DEVICE, SPEAKER], PHONE_SINK_DEVICE)
+    assert audio_player._chosen_device() is SPEAKER
+    media_devices.change([PHONE_SINK_DEVICE], PHONE_SINK_DEVICE)
+    assert audio_player._chosen_device() is None
+
+
 # --- The player -----------------------------------------------------------------------
 
 

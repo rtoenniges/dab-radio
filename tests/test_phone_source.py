@@ -13,6 +13,7 @@ import pytest
 from PyQt6.QtWidgets import QApplication
 
 from audio.bluetooth_route import BluetoothRoute
+from audio.outputs import PHONE_INPUT
 from dab.announcement import AnnouncementStatus
 from dab.fig import Announcement
 from net.bluetooth import DEVICE, MEDIA_TRANSPORT, BluetoothManager
@@ -21,9 +22,9 @@ from tests.fake_bluez import PHONE, PHONE_PLAYER, FakeBus
 from tests.fake_receiver import ENSEMBLE_5C, SERVICES_5C
 from tests.test_bluetooth_route import FakePactl, _FakeSystemVolume
 from ui import receiver_controller
-from ui.phone_source import ALERT, ANNOUNCEMENT, RECORDING, PhoneSource, input_prefix
+from ui.phone_source import ALERT, ANNOUNCEMENT, RECORDING, PhoneSource
 
-PREFIX = "bluez_input.A0_B1_C2_0A_0B_0C."
+PREFIX = PHONE_INPUT  # the monitor of the sink the phone plays into
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -74,10 +75,6 @@ def phone(bluetooth, bus):
     source = PhoneSource(bluetooth)
     source.start()
     return source
-
-
-def test_the_input_is_named_after_the_phone():
-    assert input_prefix("A0:B1:C2:0A:0B:0C") == PREFIX
 
 
 def test_a_phone_that_starts_to_play_becomes_the_source(phone, bus):
@@ -138,15 +135,15 @@ def test_toggle_plays_and_pauses_and_chooses_the_phone_first(phone, bus):
     assert _commands(bus) == ["Play", "Pause", "Play"]
 
 
-def test_a_new_stream_asks_for_the_input_again(phone, bus):
+def test_a_new_stream_asks_for_nothing_new(phone, bus):
+    """The phone plays into its sink all the while: the input stays the same over the
+    streams it starts."""
     inputs = _Recorder(phone.input_wanted)
-    _play_on_the_phone(bus)  # playing, then its stream: the input is there to open now
-    assert inputs.calls == [(PREFIX,), (PREFIX,)]
+    _play_on_the_phone(bus)
+    assert inputs.calls == [(PREFIX,)]
     bus.end_phone_stream()
     bus.add_phone_stream(state="pending")  # the phone started anew
-    assert inputs.calls == [(PREFIX,)] * 3
-    bus._set(next(iter(bus.objects)), DEVICE, "Alias", "x")  # anything else: not again
-    assert len(inputs.calls) == 3
+    assert inputs.calls == [(PREFIX,)]
 
 
 def test_the_phone_going_gives_the_station_back(phone, bus):

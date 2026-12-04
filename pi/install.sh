@@ -1080,16 +1080,23 @@ step_bluetooth() {
     # starts: at the reboot.
     wp_conf=/etc/wireplumber/wireplumber.conf.d
     user_wp=.config/wireplumber/wireplumber.conf.d
+    # The sink a phone playing to the radio plays into, which that WirePlumber sends
+    # its stream to; PipeWire too reads its fragments when it starts.
+    user_pw=.config/pipewire/pipewire.conf.d
     if [ ! -d "$wp_conf" ]; then
         run mkdir -p "$wp_conf"
     fi
     if [ "$DRY_RUN" -eq 0 ]; then
         user_dir "$user_wp"
+        user_dir "$user_pw"
     fi
     put_changed=0
     put "$REPO/pi/50-dab-radio-no-bluetooth.conf" "$wp_conf/50-dab-radio-no-bluetooth.conf"
     put "$REPO/pi/50-dab-radio-bluetooth.conf" "$USER_HOME/$user_wp/50-dab-radio-bluetooth.conf"
     [ "$put_changed" -eq 0 ] || needs_reboot WirePlumber
+    put_changed=0
+    put "$REPO/pi/50-dab-radio-phone.conf" "$USER_HOME/$user_pw/50-dab-radio-phone.conf"
+    [ "$put_changed" -eq 0 ] || needs_reboot PipeWire
     end_with_changes
 }
 

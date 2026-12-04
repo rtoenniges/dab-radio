@@ -2,8 +2,8 @@
 through the equalizer (`audio.equalizer`) on the way; and of a recording in place of the
 live audio (`AudioPlayer.play`, `recording.playback`), through the same decoders and
 the same path, so that volume, equalizer, output and spectrum hold for it alike. A phone
-playing to the radio over Bluetooth comes in as an input of the system, decoded already
-(`AudioPlayer.play_input`), and takes the same path from the equalizer on."""
+playing to the radio over Bluetooth comes in decoded already, from the monitor of a sink
+of its own (`AudioPlayer.play_input`), and takes the same path from the equalizer on."""
 
 from __future__ import annotations
 
@@ -11,19 +11,19 @@ import logging
 import time
 
 import numpy as np
-from PyQt6.QtCore import QIODevice, QObject, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QIODevice, QObject, QProcess, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtMultimedia import (
     QAudio,
     QAudioDevice,
     QAudioFormat,
     QAudioSink,
-    QAudioSource,
     QMediaDevices,
 )
 
 from audio.aac import AacDecoder, AacDecoderError
 from audio.equalizer import Equalizer, EqualizerSettings, warm_up
 from audio.mp2 import Mp2Decoder, Mp2DecoderError
+from audio.outputs import PHONE_SINK
 from audio.spectrum import SpectrumAnalyzer
 from dsp.mp2_frame import Mp2Format, Mp2FrameResult
 from dsp.superframe import SUPERFRAME_SECONDS, AudioFormat, SuperframeResult
@@ -105,18 +105,27 @@ INPUT_MAX_QUEUED_SECONDS = 0.4
 # What the input is read as; the system converts whatever the phone sends.
 INPUT_SAMPLE_RATE = 48_000
 INPUT_CHANNELS = 2
-# The buffer of the input itself; it is read at every refill and as data arrive, at
-# most so many reads at a time, each what the input says it has, else a chunk of this.
-INPUT_BUFFER_SECONDS = 0.2
-INPUT_READS = 8
-INPUT_READ_CHUNK = 16_384
-# The input appears only once the phone sends and goes again when it has stopped for a
-# while: until it is there it is looked for every so many refills (0.2 s).
-INPUT_SEARCH_FLUSHES = 10
-# An input open that has delivered nothing for this long is opened anew when asked for
-# again (`play_input`): the phone may have stopped and started anew, and its input with
-# it, while the reading of the old one went on without a word.
-INPUT_STALL_SECONDS = 1.0
+# What reads the input: parec of PulseAudio's tools, through pipewire-pulse, asked for
+# this much latency; tried again every so many refills (2 s) once it has ended; given
+# this long to end when killed.
+PAREC = "parec"
+INPUT_LATENCY_MS = 40
+INPUT_RETRY_FLUSHES = 100
+INPUT_KILL_WAIT_MS = 200
+
+
+def parec_arguments(source: str) -> list[str]:
+    """parec's arguments for the source `source`: raw samples on its standard output, as
+    the player plays them."""
+    return [
+        f"--device={source}",
+        "--format=s16le",
+        f"--rate={INPUT_SAMPLE_RATE}",
+        f"--channels={INPUT_CHANNELS}",
+        f"--latency-msec={INPUT_LATENCY_MS}",
+        "--client-name=dab-radio",
+        "--stream-name=Phone",
+    ]
 
 
 class AudioPlayer(QObject):
@@ -202,12 +211,14 @@ class AudioPlayer(QObject):
         self._source_failed = 0
         self._source_silent = 0
         self._source_warned = False
-        # The input played in place of the live audio (`play_input`): the start of its
-        # id, the reading of it once found, what was read last (a part of a frame left
-        # over) and when, and whether the reserve is building up anew.
-        self._input_prefix: str | None = None
-        self._input: QAudioSource | None = None
-        self._input_device: QIODevice | None = None
+        # The input played in place of the live audio (`play_input`): the name of the
+        # source, parec reading it, what was read last (a part of a frame left over)
+        # and when, whether the reserve is building up anew, whether parec cannot be
+        # started at all, and whether its end has been told.
+        self._input_name: str | None = None
+        self._input: QProcess | None = None
+        self._input_broken = False
+        self._input_warned = False
         self._input_rest = b""
         self._input_read_at = 0.0
         self._input_refill = True
@@ -236,7 +247,7 @@ class AudioPlayer(QObject):
         first fill, since only the superframes refill otherwise. The input of a phone
         playing in place of the station plays on (`play_input`)."""
         self._drop_source()
-        if self._input_prefix is not None:
+        if self._input_name is not None:
             self._close_decoder()
             self._audio_format = None
             return
@@ -317,7 +328,7 @@ class AudioPlayer(QObject):
         before every burst. With silence at the gap the time axis stands still and the
         reserve is preserved.
         """
-        if self._source is not None or self._input_prefix is not None:
+        if self._source is not None or self._input_name is not None:
             return  # a recording or a phone plays instead; the live audio is dropped
         if result.audio_format is None or not result.sync_ok:
             self._conceal(SUPERFRAME_SECONDS)
@@ -360,7 +371,7 @@ class AudioPlayer(QObject):
         allocation may be corrupted, and a decoder working from a wrong allocation
         produces loud artefacts rather than just noise.
         """
-        if self._source is not None or self._input_prefix is not None:
+        if self._source is not None or self._input_name is not None:
             return  # a recording or a phone plays instead
         if not result.sync_ok or not result.crc_ok:
             self._conceal(result.audio_format.duration_seconds)
@@ -496,26 +507,24 @@ class AudioPlayer(QObject):
     # --- The input of a phone in place of the live audio -------------------------------
 
     @pyqtSlot(object)
-    def play_input(self, prefix: object) -> None:
-        """Plays the input of the system whose id begins with `prefix` (a phone playing
-        to the radio over Bluetooth, `net.bluetooth_media`) in place of the live audio,
-        which is dropped undecoded meanwhile; None gives the live audio back, decoder
-        and sound card made anew with the next superframe as after a change of station.
+    def play_input(self, name: object) -> None:
+        """Plays the source of the sound system with this name (the monitor of the sink a
+        phone playing to the radio over Bluetooth plays into, `audio.outputs.PHONE_INPUT`)
+        in place of the live audio, which is dropped undecoded meanwhile; None gives the
+        live audio back, decoder and sound card made anew with the next superframe as
+        after a change of station.
 
-        The input appears only once the phone sends and goes when it has stopped: it is
-        looked for every `INPUT_SEARCH_FLUSHES` refills until it is there. Asked for
-        again, an input that has delivered nothing for `INPUT_STALL_SECONDS` is opened
-        anew, for the phone may have started a new one meanwhile."""
-        wanted = str(prefix) if prefix else None
+        Read with parec (from `pulseaudio-utils`, there for pactl already): Qt lists no
+        monitors among its inputs. A parec that ends (no such source yet, the sound server
+        restarted) is started anew every `INPUT_RETRY_FLUSHES` refills; one that cannot
+        be started at all is not tried again until the next phone."""
+        wanted = str(name) if name else None
         if wanted is None:
-            if self._input_prefix is not None:
+            if self._input_name is not None:
                 self._end_input()
                 self.status_changed.emit(tr("Back to the station"))
             return
-        if wanted == self._input_prefix:
-            if self._input is not None and _clock() - self._input_read_at >= INPUT_STALL_SECONDS:
-                logger.info("The input of the phone delivers nothing; it is opened anew")
-                self._close_input()
+        if wanted == self._input_name:
             if self._input is None:
                 self._open_input()
             return
@@ -529,65 +538,39 @@ class AudioPlayer(QObject):
         self._equalizer.reset()
         if self._spectrum is not None:
             self._spectrum.reset()
-        self._input_prefix = wanted
+        self._input_name = wanted
+        self._input_broken = False
+        self._input_warned = False
         self._bytes_per_second = INPUT_SAMPLE_RATE * INPUT_CHANNELS * 2
         self.format_changed.emit(None)
         self.status_changed.emit(tr("Playing from the phone"))
-        logger.info("Playing the input %s… in place of the station", wanted)
+        logger.info("Playing %s in place of the station", wanted)
         self._open_input()
 
     def _open_input(self) -> None:
-        """Opens the input asked for, if it is there by now."""
-        prefix = self._input_prefix
-        assert prefix is not None
-        device = next(
-            (
-                d
-                for d in _audio_inputs()
-                if bytes(d.id()).decode(errors="replace").startswith(prefix)
-            ),
-            None,
-        )
-        if device is None:
+        """Starts parec on the source asked for."""
+        name = self._input_name
+        assert name is not None
+        if self._input_broken:
             return
-        audio_format = QAudioFormat()
-        audio_format.setSampleRate(INPUT_SAMPLE_RATE)
-        audio_format.setChannelCount(INPUT_CHANNELS)
-        audio_format.setSampleFormat(QAudioFormat.SampleFormat.Int16)
-        source = QAudioSource(device, audio_format, self)
-        source.setBufferSize(int(INPUT_BUFFER_SECONDS * self._bytes_per_second))
-        reading = source.start()
-        if reading is None:
-            logger.warning("Could not read %s", device.description())
-            source.deleteLater()
-            return
-        self._input = source
-        self._input_device = reading
+        process = QProcess(self)
+        process.setProgram(PAREC)
+        process.setArguments(parec_arguments(name))
+        process.readyReadStandardOutput.connect(self._read_input)
+        process.finished.connect(self._on_input_finished)
+        process.errorOccurred.connect(self._on_input_error)
+        self._input = process
         self._input_rest = b""
         self._input_read_at = _clock()
         self._input_refill = True
-        reading.readyRead.connect(self._read_input)
-        source.stateChanged.connect(self._on_input_state_changed)
-        logger.info("Reading %s", device.description())
+        process.start()
 
     def _read_input(self) -> None:
-        """Takes what the input has, whole frames only (the rest waits for the next).
-
-        In sizes asked for: Qt opens the device of an input unbuffered, and `readAll`
-        on such a device reads in chunks of the size of its buffer, none, so it always
-        came back empty, while the audio piled up in the sound server."""
-        reading = self._input_device
-        source = self._input
-        if reading is None or source is None:
+        """Takes what parec has written, whole frames only (the rest waits)."""
+        process = self._input
+        if process is None:
             return
-        chunks = [self._input_rest]
-        for _ in range(INPUT_READS):
-            available = source.bytesAvailable()
-            chunk = bytes(reading.read(available if available > 0 else INPUT_READ_CHUNK))
-            if not chunk:
-                break
-            chunks.append(chunk)
-        data = b"".join(chunks)
+        data = self._input_rest + bytes(process.readAllStandardOutput())
         if not data:
             return
         frame = 2 * INPUT_CHANNELS
@@ -597,32 +580,43 @@ class AudioPlayer(QObject):
             self._input_read_at = _clock()
             self._append(np.frombuffer(data[:whole], dtype=np.int16))
 
-    def _on_input_state_changed(self, state: QAudio.State) -> None:
-        """An input that stopped by itself (its phone went) is closed and looked for
-        again."""
-        source = self._input
-        if source is None or state != QAudio.State.StoppedState:
+    def _on_input_finished(self, exit_code: int, _status: QProcess.ExitStatus) -> None:
+        """parec ended by itself: once into the log with what it said, then tried again."""
+        process = self._input
+        if process is None:
             return
-        if source.error() != QAudio.Error.NoError:
-            logger.info("The input of the phone ended (%s)", source.error().name)
+        said = bytes(process.readAllStandardError()).decode(errors="replace").strip()
+        log = logger.info if self._input_warned else logger.warning
+        self._input_warned = True
+        log("parec on %s ended (%d): %s", self._input_name, exit_code, said or "nothing said")
+        self._close_input()
+
+    def _on_input_error(self, error: QProcess.ProcessError) -> None:
+        if error == QProcess.ProcessError.FailedToStart:
+            logger.warning("parec could not be started; the phone stays silent")
+            self._input_broken = True
             self._close_input()
 
     def _close_input(self) -> None:
-        if self._input is not None:
-            self._input.stateChanged.disconnect(self._on_input_state_changed)
-            self._input.stop()
-            self._input.deleteLater()
+        process = self._input
         self._input = None
-        self._input_device = None
         self._input_rest = b""
+        if process is None:
+            return
+        process.readyReadStandardOutput.disconnect(self._read_input)
+        process.finished.disconnect(self._on_input_finished)
+        process.errorOccurred.disconnect(self._on_input_error)
+        process.kill()
+        process.waitForFinished(INPUT_KILL_WAIT_MS)
+        process.deleteLater()
 
     def _end_input(self) -> None:
         """Back from the input to the live audio (or to a recording)."""
-        if self._input_prefix is None:
+        if self._input_name is None:
             return
-        logger.info("The input %s… ends", self._input_prefix)
+        logger.info("%s is no longer played", self._input_name)
         self._close_input()
-        self._input_prefix = None
+        self._input_name = None
         self._teardown_sink()
         self._buffer.clear()
         self._level_pending = np.empty((0, 0), dtype=np.int16)
@@ -630,7 +624,7 @@ class AudioPlayer(QObject):
     def _pcm_format(self) -> tuple[int, int]:
         """Sample rate and channels of the audio queued: the input's while it plays,
         else the decoder's."""
-        if self._input_prefix is not None:
+        if self._input_name is not None:
             return INPUT_SAMPLE_RATE, INPUT_CHANNELS
         assert self._decoder is not None
         return self._decoder.sample_rate, self._decoder.channels
@@ -779,7 +773,7 @@ class AudioPlayer(QObject):
         # or swaps the channels, and the sound card plays loud noise until another cut
         # happens to shift them back. rtl_tcp over Wi-Fi delivers in bursts and so
         # builds backlogs often.
-        limit = MAX_QUEUED_SECONDS if self._input_prefix is None else INPUT_MAX_QUEUED_SECONDS
+        limit = MAX_QUEUED_SECONDS if self._input_name is None else INPUT_MAX_QUEUED_SECONDS
         excess = self._queued_seconds() - limit
         if excess > 0 and self._bytes_per_second:
             frame = 2 * channels
@@ -850,12 +844,24 @@ class AudioPlayer(QObject):
     def _chosen_device(self) -> QAudioDevice | None:
         """The device to play to: the one chosen if it is there, else the default of
         the system; None without any. A device whose stream ended (`_lost`) counts as
-        not there, however Qt lists it."""
+        not there, however Qt lists it. Never the sink a phone plays into
+        (`audio.outputs.PHONE_SINK`), should the system take it for its default: in its
+        place the first other output."""
         if self._output_id is not None and self._output_id not in self._lost:
             for device in QMediaDevices.audioOutputs():
                 if bytes(device.id()) == self._output_id:
                     return device
         device = QMediaDevices.defaultAudioOutput()
+        if not device.isNull() and bytes(device.id()) == PHONE_SINK.encode():
+            device = next(
+                (
+                    d
+                    for d in QMediaDevices.audioOutputs()
+                    if bytes(d.id()) not in (PHONE_SINK.encode(), *self._lost)
+                ),
+                None,
+            )
+            return device
         if device.isNull() or bytes(device.id()) in self._lost:
             return None
         return device
@@ -936,7 +942,7 @@ class AudioPlayer(QObject):
             state == QAudio.State.IdleState
             and self._playing
             and not self._source_exhausted()
-            and self._input_prefix is None  # a phone pausing is no dropout
+            and self._input_name is None  # a phone pausing is no dropout
         ):
             self._underruns += 1
             self.status_changed.emit(
@@ -955,8 +961,8 @@ class AudioPlayer(QObject):
             self._pull()
             self._report_playback()
             self._warn_if_silent()
-        if self._input_prefix is not None:
-            if self._input is None and self._flushes % INPUT_SEARCH_FLUSHES == 0:
+        if self._input_name is not None:
+            if self._input is None and self._flushes % INPUT_RETRY_FLUSHES == 0:
                 self._open_input()
             self._read_input()
             if not self._refill_input():
@@ -969,7 +975,7 @@ class AudioPlayer(QObject):
             # Only start once enough reserve has built up (see PREBUFFER_SECONDS),
             # otherwise the beginning stutters; the rest of a recording, however short,
             # plays. Not while a recording is paused before it even started.
-            prebuffer = PREBUFFER_SECONDS if self._input_prefix is None else INPUT_PREBUFFER_SECONDS
+            prebuffer = PREBUFFER_SECONDS if self._input_name is None else INPUT_PREBUFFER_SECONDS
             if (buffered < prebuffer and not self._source_exhausted()) or self._paused:
                 self._report_buffer(buffered)
                 return
@@ -1073,11 +1079,6 @@ class AudioPlayer(QObject):
         if self._decoder is not None:
             self._decoder.close()
             self._decoder = None
-
-
-def _audio_inputs() -> list[QAudioDevice]:
-    """The inputs of the system (a phone playing to the radio is one)."""
-    return QMediaDevices.audioInputs()
 
 
 def _default_output_id() -> bytes | None:

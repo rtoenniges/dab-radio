@@ -1,10 +1,11 @@
 """What a phone plays to the radio over Bluetooth, as BlueZ tells it.
 
 To a phone the radio is a Bluetooth loudspeaker. PipeWire registers the sink side of
-A2DP with BlueZ, and the stream a phone sends becomes an input of the system, which the
-radio reads (`audio.player.AudioPlayer.play_input`); `pi/50-dab-radio-bluetooth.conf`
-gives it that role, for by default PipeWire plays it straight to the default output,
-past the radio's player and its volume. BlueZ publishes the stream as a transport
+A2DP with BlueZ and plays the stream a phone sends; `pi/50-dab-radio-bluetooth.conf`
+sends it into a sink of its own (`audio.outputs.PHONE_SINK`), whose monitor the radio
+reads (`audio.player.AudioPlayer.play_input`), for by default PipeWire plays it straight
+to the default output, past the radio's player and its volume. BlueZ publishes the
+stream as a transport
 (`org.bluez.MediaTransport1`, the radio's side being the sink) with its codec and the
 phone's volume, 0 to 127, which follows the phone's keys (AVRCP absolute volume).
 

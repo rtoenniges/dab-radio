@@ -1602,8 +1602,8 @@ class ReceiverController(QObject):
         bluetooth.device_connected.connect(self._on_bluetooth_connected)
         self._route_bluetooth()
         # A phone playing to the radio (`ui.phone_source`): only here, where the system
-        # makes its stream an input for the radio (`pi/50-dab-radio-bluetooth.conf`)
-        # rather than playing it itself.
+        # sends its stream into a sink the radio hears (`pi/50-dab-radio-bluetooth.conf`)
+        # rather than to the loudspeaker.
         phone = PhoneSource(bluetooth, self)
         self._phone_source = phone
         phone.input_wanted.connect(self._audio_input_set)

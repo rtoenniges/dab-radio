@@ -13,6 +13,13 @@ from dataclasses import dataclass
 
 from PyQt6.QtMultimedia import QMediaDevices
 
+# The sink a phone playing to the radio over Bluetooth plays into (made by
+# `pi/50-dab-radio-phone.conf`, chosen for the phone by `pi/50-dab-radio-bluetooth.conf`),
+# and its monitor, which the radio reads while the phone is its source
+# (`audio.player.AudioPlayer.play_input`). Not an output to choose.
+PHONE_SINK = "dab_radio_phone"
+PHONE_INPUT = f"{PHONE_SINK}.monitor"
+
 
 @dataclass(frozen=True)
 class AudioOutput:
@@ -32,11 +39,14 @@ def is_bluetooth(device_id: str, name: str) -> bool:
 
 
 def audio_outputs() -> list[AudioOutput]:
-    """The outputs of the system, in Qt's order, the default marked."""
+    """The outputs of the system, in Qt's order, the default marked; not the sink of
+    the phone."""
     default = QMediaDevices.defaultAudioOutput()
     outputs = []
     for device in QMediaDevices.audioOutputs():
         device_id = bytes(device.id()).decode("utf-8", "replace")
+        if device_id == PHONE_SINK:
+            continue
         name = device.description()
         outputs.append(
             AudioOutput(device_id, name, is_bluetooth(device_id, name), device.id() == default.id())

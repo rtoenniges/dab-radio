@@ -14,11 +14,10 @@ The rules:
   a warning the phone plays on where it played before, after a recording it waits.
 
 Reception goes on all the while, so that announcements and warnings are noticed at all.
-The phone is heard through an input of the system (`audio.player.AudioPlayer.play_input`);
-while nobody reads that input, PipeWire does not take the stream up and the phone keeps
-trying anew, which costs nothing. So the input is asked for whenever the phone is the
-source and nothing interrupts it, and asked for again with every new stream of the
-phone, for the input goes with the stream and comes anew with the next.
+A phone plays into a sink of its own all the while it plays (`audio.outputs.PHONE_SINK`,
+set up on the Pi); the radio reads that sink's monitor whenever the phone is the source
+and nothing interrupts it (`audio.player.AudioPlayer.play_input`), else the phone goes
+unheard.
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ from dataclasses import dataclass
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from audio.outputs import PHONE_INPUT
 from net.bluetooth import BluetoothManager, Device
 from net.bluetooth_media import PhonePlayer, PhoneStream
 
@@ -41,12 +41,6 @@ ANNOUNCEMENT = "announcement"
 RECORDING = "recording"
 # After these the phone plays on where it played before; after a recording it waits.
 _RESUMING = frozenset({ALERT, ANNOUNCEMENT})
-
-
-def input_prefix(address: str) -> str:
-    """The start of the name PipeWire gives the input of the phone with this address
-    ("bluez_input.AC_3E_B1_23_C8_96.2"); the number at the end is its device's own."""
-    return f"bluez_input.{address.replace(':', '_')}."
 
 
 @dataclass(frozen=True)
@@ -79,8 +73,8 @@ class PhoneSource(QObject):
     """The source of the radio and the rules between station and phone (see above)."""
 
     changed = pyqtSignal()  # the phone, its player or stream, the source
-    # The input to play in place of the station, by the start of its name; None for the
-    # station. Again with every new stream of the phone.
+    # The input to play in place of the station (`audio.outputs.PHONE_INPUT`), None for
+    # the station.
     input_wanted = pyqtSignal(object)
     # A phone started to play by itself and is the source now (a recording playing is
     # to end: the latest wish counts).
@@ -95,9 +89,8 @@ class PhoneSource(QObject):
         self._resume_play = False
         # Whether each player played at the last look, for the start of playing.
         self._was_playing: dict[str, bool] = {}
-        # What was asked of the player last: the input, and the stream it came with.
+        # What was asked of the player last.
         self._input: str | None = None
-        self._stream_path: str | None = None
         bluetooth.media_changed.connect(self._on_media_changed)
         bluetooth.changed.connect(self._on_devices_changed)
 
@@ -255,19 +248,9 @@ class PhoneSource(QObject):
 
     def _update_input(self) -> None:
         """Asks the player for the phone's input while the phone is the source and
-        nothing interrupts it, else for the station; again for a new stream."""
-        wanted = None
-        stream_path = None
-        if self._active and not self._interruptions and self._device is not None:
-            device = self._bluetooth.device(self._device)
-            if device is not None:
-                wanted = input_prefix(device.address)
-                stream = self._bluetooth.phone_stream(device.path)
-                stream_path = None if stream is None else stream.path
-        renewed = (
-            wanted is not None and stream_path is not None and stream_path != self._stream_path
-        )
-        if wanted != self._input or renewed:
+        nothing interrupts it, else for the station."""
+        heard = self._active and not self._interruptions and self._device is not None
+        wanted = PHONE_INPUT if heard else None
+        if wanted != self._input:
             self._input = wanted
             self.input_wanted.emit(wanted)
-        self._stream_path = stream_path
