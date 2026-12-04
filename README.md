@@ -39,6 +39,9 @@ Two user interfaces share one core:
   until switched on in the settings.
 - **Audio:** a five-band equalizer for all stations or per station, output to the sound
   card, a USB sound card or Bluetooth devices.
+- **Phone over Bluetooth** (Touch UI): a phone plays to the radio as to a Bluetooth
+  loudspeaker. The radio page shows title, artist and progress, its buttons pause, play
+  and skip on the phone, and announcements and emergency warnings pause it.
 - **Recording** (Touch UI): the last titles played, split at the title changes and
   stored on a USB drive. Titles can be kept, and a cutter sets their start and end
   losslessly, also beyond the original file, for stations whose labels come late or not
@@ -88,7 +91,8 @@ what German ensembles carry (ARD TPEG, GEPOS); elsewhere they stay empty.
 
 The script installs the system packages (the kiosk compositor cage, PipeWire, BlueZ,
 NetworkManager, UDisks2, FAAD2, mpg123 and the libraries Qt needs), the udev and polkit
-rules from `pi/`, Python 3.14 with the packages, and a systemd unit that starts the radio
+rules and the settings for PipeWire and WirePlumber from `pi/`, Python 3.14 with the
+packages, and a systemd unit that starts the radio
 on tty1 at boot. The radio is installed in `/opt/dab-radio` and runs under its own account
 `dabradio` (no password, no login shell); its data is in
 `/var/lib/dab-radio/.local/share/dab-radio`. Every step checks first and changes only what
@@ -136,7 +140,7 @@ A rail on the left leads to five pages:
 
 | Page | Content |
 |---|---|
-| Radio | Slideshow, Dynamic Label, programme and Journaline of the station playing; volume, mute and equalizer. A long press on the slideshow puts a diagram in its place (spectrum, constellation, null symbol in 3D …), a long press on the loudspeaker chooses the output, and the badge on the slideshow leads to the recordings. |
+| Radio | Slideshow, Dynamic Label, programme and Journaline of the station playing, or the phone playing to the radio; volume, mute and equalizer. A long press on the slideshow puts a diagram in its place (spectrum, constellation, null symbol in 3D …), a long press on the loudspeaker chooses the output, and the badge on the slideshow leads to the recordings. |
 | Stations | All known stations as tiles, filtered by favourites or ensemble. A long press marks a favourite; **Scan** reads all channels. |
 | Services | Data services, programme guide, GNSS and traffic |
 | Signal | Overview, synchronisation, OFDM, a 3D detail view of one captured second, single frequency network, error correction |
@@ -145,6 +149,35 @@ A rail on the left leads to five pages:
 The Touch UI also runs in a 1280 × 720 window on a PC:
 `uv run python src/main.py --touch`.
 
+### Playing from a phone
+
+<p>
+  <img src="docs/screenshots/touch-phone.png" width="49%" alt="The Touch UI: a phone playing">
+</p>
+
+A phone, Android or iPhone, plays to the radio as to any Bluetooth loudspeaker, through
+the radio's volume, equalizer and output. To pair it:
+
+1. Open the Bluetooth settings on the phone and leave them open; only then can the radio
+   find it.
+2. On the radio, under **Settings › Bluetooth**, search, tap the phone, tap **Pair** and
+   confirm on the phone.
+
+From then on the phone connects by itself when it is near. Once it plays, the radio page
+shows it in place of the station: its name, title, artist, album and how far the track
+has played. The buttons beneath pause, play and skip on the phone. The volume slider is
+the phone's own volume, which its keys move as well; the station keeps its own. A chip
+at the top right switches between the station and the phone, and choosing a station
+pauses the phone.
+
+Reception goes on meanwhile: an announcement (with **Switch to announcements** on) or an
+emergency warning pauses the phone, which plays on afterwards.
+
+Bluetooth audio uses SBC in both directions, for phones and headphones alike: with
+aptX HD or Opus some phones break the stream off after a moment, and PipeWire keeps one
+list of codecs for both. Phones send no cover art over Bluetooth, so the radio shows the
+phone's symbol instead, and browsing the phone's music stays on the phone.
+
 ### Troubleshooting
 
 | Problem | Solution |
@@ -152,6 +185,7 @@ The Touch UI also runs in a 1280 × 720 window on a PC:
 | No touch input after booting | The touch controller sometimes fails to respond at boot, mostly after a warm start. The unit rebinds the driver (`pi/rebind-touch.sh`); if the touch stays dead, unplug the power instead of rebooting. |
 | Dimming the screen has no effect | The udev rule for the backlight is missing. Run the install script again. |
 | Bluetooth headphones connect but stay silent | PipeWire's Bluetooth plugin or the WirePlumber settings are missing. Run the install script again. |
+| A phone plays, but the radio stays silent or the phone is heard beside the station | The settings for PipeWire and WirePlumber are missing or not yet in effect. Run the install script again and reboot. |
 | Bluetooth headphones sound tinny | Another device holds the Pi's only A2DP stream, so they fall back to the hands-free profile. Choose them under Settings › Audio › Output. |
 | The RSPduo is not found | The SDRplay API service must be running, and only API 3.15 is accepted. |
 | The rtl_tcp server refuses the connection | rtl_tcp listens only on its own computer unless started with `-a 0.0.0.0` (or its address). |
