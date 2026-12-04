@@ -7,6 +7,11 @@ All notable changes to the radio. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Touch UI: Switching from the station to the phone no longer plays a moment at full
+  volume through Bluetooth headphones
+
 ## [1.7.0] - 2026-12-04
 
 ### Added

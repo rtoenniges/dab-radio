@@ -168,6 +168,12 @@ BLUETOOTH_RETRY_MS = 1000
 # the answer to that: a phone with fewer steps answers with its nearest, and while a
 # finger drags the slider the answers lag behind; the slider must not jump under it.
 PHONE_VOLUME_SETTLE_S = 0.5
+# As a phone becomes the source, an output with a volume of its own (Bluetooth
+# headphones) goes up to its top, for the phone's own volume is in its audio. The
+# station's audio still on its way would play out at that level, at full volume for a
+# moment: the output keeps the station's level this long, the player held silent,
+# about twice what headphones take between the radio and the ear.
+PHONE_LEVEL_DELAY_MS = 500
 # The equalizer (see `ReceiverController.equalizer_state`): per station or not, the one
 # of all stations and those of single stations, each as JSON of `EqualizerState.to_dict`,
 # the latter by SId in hex ({"D220": {...}}).
@@ -767,6 +773,14 @@ class ReceiverController(QObject):
         self._phone_volume_shown = False
         # When the radio set the phone's volume last (`PHONE_VOLUME_SETTLE_S`).
         self._phone_volume_set_at = float("-inf")
+        # Whether the output stands at the phone's level (`_output_level_percent`), and
+        # the wait for the station's audio to play out before it does
+        # (`PHONE_LEVEL_DELAY_MS`).
+        self._phone_level = False
+        self._phone_level_timer = QTimer(self)
+        self._phone_level_timer.setSingleShot(True)
+        self._phone_level_timer.setInterval(PHONE_LEVEL_DELAY_MS)
+        self._phone_level_timer.timeout.connect(self._on_phone_level_due)
         self._bluetooth_output: str | None = None
         self._bluetooth_moves: dict[str, int] = {}
         # The devices that held A2DP at the last look, and those a move of the radio's
@@ -1847,11 +1861,14 @@ class ReceiverController(QObject):
             self._update_audio_hold()
 
     def _update_audio_hold(self) -> None:
-        """Holds the player while the Bluetooth audio moves, and while reception looks
+        """Holds the player while the Bluetooth audio moves, while reception looks
         for an emergency warning in another ensemble, whose stations are not to be
-        heard at the warning's volume meanwhile."""
-        held = self._audio_held_now or (
-            self._alert is not None and self._alert.subchannel_id is None
+        heard at the warning's volume meanwhile, and while the station's audio plays out
+        before the phone's level (`PHONE_LEVEL_DELAY_MS`)."""
+        held = (
+            self._audio_held_now
+            or (self._alert is not None and self._alert.subchannel_id is None)
+            or self._phone_level_timer.isActive()
         )
         if held != self._player_held:
             self._player_held = held
@@ -1976,6 +1993,7 @@ class ReceiverController(QObject):
         to the player. After a change of output the player attenuates until the sink
         has the level: the sink may stand louder than wanted (new headphones at their
         full volume), and a moment too quiet does no harm."""
+        self._follow_phone_level()
         sink = self._system_volume_sink
         if sink is None or output_changed:
             self._volume_changed.emit(self._volume_gain())
@@ -1996,7 +2014,32 @@ class ReceiverController(QObject):
     def _output_level_percent(self) -> int:
         """Where the output stands on the slider's scale: while a phone is the source at
         the top, the "Maximum volume", for the phone's own volume comes before it."""
-        return 100 if self._phone_volume_mode else self._level_percent
+        return 100 if self._phone_level and self._phone_volume_mode else self._level_percent
+
+    def _follow_phone_level(self) -> None:
+        """The output at the phone's level while the phone is the source, else at the
+        station's. Up to the phone's only once the station's audio has played out where
+        the output applies the level itself (`PHONE_LEVEL_DELAY_MS`); down at once."""
+        if not self._phone_volume_mode:
+            waiting = self._phone_level_timer.isActive()
+            self._phone_level_timer.stop()
+            self._phone_level = False
+            if waiting:
+                self._update_audio_hold()
+        elif not self._phone_level and not self._phone_level_timer.isActive():
+            if self._output_has_own_volume():
+                self._phone_level_timer.start()
+                self._update_audio_hold()
+            else:
+                # The player attenuates: the new level is for the phone's audio only,
+                # which comes after the station's.
+                self._phone_level = True
+
+    def _on_phone_level_due(self) -> None:
+        if self._phone_volume_mode:
+            self._phone_level = True
+        self._apply_volume()
+        self._update_audio_hold()
 
     def _output_has_own_volume(self) -> bool:
         """Whether the output in use has a volume of its own that the system sets for

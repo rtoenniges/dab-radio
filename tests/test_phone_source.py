@@ -10,16 +10,22 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
+from audio import outputs
+from audio import player as audio_player
 from audio.bluetooth_route import BluetoothRoute
 from audio.outputs import PHONE_INPUT
+from audio.system_volume import raw_of_share
 from dab.announcement import AnnouncementStatus
 from dab.fig import Announcement
 from net.bluetooth import DEVICE, MEDIA_TRANSPORT, BluetoothManager
 from net.bluetooth_media import MEDIA_PLAYER
 from tests.fake_bluez import PHONE, PHONE_PLAYER, FakeBus
 from tests.fake_receiver import ENSEMBLE_5C, SERVICES_5C
+from tests.test_audio_outputs import HEADPHONES, SPEAKER, _FakeMediaDevices
+from tests.test_audio_outputs import _FakeSystemVolume as _RecordingSystemVolume
 from tests.test_bluetooth_route import FakePactl, _FakeSystemVolume
 from ui import receiver_controller
 from ui.phone_source import ALERT, ANNOUNCEMENT, RECORDING, PhoneSource
@@ -380,3 +386,98 @@ def test_a_new_stream_with_the_old_volume_gets_the_radios(radio, bus, monkeypatc
 
 def _stream_volume(bus: FakeBus) -> int:
     return bus.objects[_stream_path(bus)][MEDIA_TRANSPORT]["Volume"]
+
+
+# --- Headphones applying the level themselves -------------------------------------------
+
+
+@pytest.fixture
+def headphones_radio(monkeypatch, data_directory, make_controller, bluetooth, bus):
+    """A controller playing to Bluetooth headphones that apply the level themselves
+    (the system sets their volume), the phone connected and paused; the sets of the
+    headphones' volume are recorded."""
+    monkeypatch.setattr(outputs, "QMediaDevices", _FakeMediaDevices)
+    monkeypatch.setattr(audio_player, "QMediaDevices", _FakeMediaDevices)
+    monkeypatch.setattr(receiver_controller, "QMediaDevices", _FakeMediaDevices)
+    _FakeMediaDevices.instances.clear()
+    _FakeMediaDevices.change([SPEAKER, HEADPHONES], HEADPHONES)
+    _RecordingSystemVolume.instances.clear()
+    monkeypatch.setattr(receiver_controller, "SystemVolume", _RecordingSystemVolume)
+    monkeypatch.setattr(receiver_controller, "PHONE_LEVEL_DELAY_MS", 30)
+    controller = make_controller(data_directory, system_volume=True)
+    route = BluetoothRoute(bluetooth, runner=FakePactl(bus))
+    _connect_phone(bus)
+    controller.attach_bluetooth(bluetooth, route)
+    controller._audio_player.output_changed.emit(HEADPHONES.id(), "WH-1000XM4")
+    controller.set_volume_percent(30)
+    return controller
+
+
+def test_headphones_go_up_to_the_phones_level_only_after_the_station_played_out(
+    headphones_radio, bus
+):
+    """Up at once, the station's audio still on its way would play at the top of the
+    headphones' range for a moment."""
+    radio = headphones_radio
+    (system,) = _RecordingSystemVolume.instances
+    headphones = HEADPHONES.id().decode()
+    held = _Recorder(radio._audio_held)
+    inputs = _Recorder(radio._audio_input_set)
+    station = (headphones, raw_of_share(0.30))
+    phone = (headphones, raw_of_share(1.0))
+    assert system.sets[-1] == station
+
+    radio.select_phone()
+    assert inputs.last == PREFIX
+    assert system.sets[-1] == station and held.last is True  # the station plays out
+    radio.set_volume_ceiling_db(0)  # anything applying the level meanwhile: the same
+    assert system.sets[-1] == station
+
+    QTest.qWait(80)
+    assert system.sets[-1] == phone and held.last is False
+
+    # Back to the station: down at once, nothing to wait for.
+    radio.leave_phone()
+    assert system.sets[-1] == station and held.last is False
+
+
+def test_back_to_the_station_before_the_wait_is_over_keeps_its_level(headphones_radio, bus):
+    radio = headphones_radio
+    (system,) = _RecordingSystemVolume.instances
+    held = _Recorder(radio._audio_held)
+    radio.select_phone()
+    radio.leave_phone()
+    assert held.last is False
+    QTest.qWait(80)
+    assert system.sets[-1] == (HEADPHONES.id().decode(), raw_of_share(0.30))
+
+
+def test_an_announcement_ending_raises_the_level_after_the_wait_as_well(
+    headphones_radio, bus, fake_workers
+):
+    radio = headphones_radio
+    (system,) = _RecordingSystemVolume.instances
+    headphones = HEADPHONES.id().decode()
+    _receive_5c(radio, fake_workers)
+    radio.set_announcement_switching(True)
+    _play_on_the_phone(bus)
+    QTest.qWait(80)
+    assert system.sets[-1] == (headphones, raw_of_share(1.0))
+    traffic = Announcement(cluster_id=1, flags=0x0002, new=True, subchannel_id=9)
+    radio.dsp_worker.announcement_ready.emit(
+        AnnouncementStatus(None, alarm_enabled=False, active=traffic)
+    )
+    assert system.sets[-1] == (headphones, raw_of_share(0.30))  # down at once
+
+    radio.dsp_worker.announcement_ready.emit(AnnouncementStatus(None, alarm_enabled=False))
+    assert system.sets[-1] == (headphones, raw_of_share(0.30))  # the announcement plays out
+    QTest.qWait(80)
+    assert system.sets[-1] == (headphones, raw_of_share(1.0))
+
+
+def test_a_loudspeaker_takes_the_phones_level_at_once(radio, bus):
+    """The player attenuates for it, and the new gain reaches it after the input: the
+    station's audio is gone by then."""
+    held = _Recorder(radio._audio_held)
+    radio.select_phone()
+    assert held.calls == [] and radio._phone_level
