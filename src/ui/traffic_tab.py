@@ -349,6 +349,10 @@ class TrafficTab(QWidget):
 
     def render(self) -> None:
         self._update_status()
+        # The network is read on first use (`TrafficModel.roads`): have it read the
+        # first time this tab is drawn, as the touch surface does.
+        if self._model.roads is not None and self._road_map.network is None:
+            self._on_roads_changed()
         self._model.expire()
         now = time.monotonic()
         due = self._data_changed and (
