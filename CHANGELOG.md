@@ -7,6 +7,10 @@ All notable changes to the radio. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Desktop: The traffic map shows the road network again
+
 ## [1.7.2] - 2026-12-04
 
 ### Fixed
