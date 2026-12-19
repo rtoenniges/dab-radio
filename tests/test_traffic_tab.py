@@ -7,9 +7,11 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np
 import pytest
 from PyQt6.QtWidgets import QApplication
 
+import ui.traffic_model
 from dab.data_group import parse_data_group
 from dab.gnss import Observer
 from dab.tpeg import AID_TEC, AID_TFP, TpegDecoder
@@ -116,6 +118,33 @@ def test_map_draws_the_openlr_lines(tab):
     tab._select_row(AID_TEC, 0)
     xs, _ys = tab._selected_line.getData()
     assert list(xs) == [9.79473, 9.79868]
+
+
+def test_the_road_network_is_read_on_the_first_drawing(monkeypatch, tmp_path):
+    """The network is read on first use (`TrafficModel.roads`), so the tab has to use it
+    when it first draws the map; else the file is there but never read."""
+    _app = QApplication.instance() or QApplication([])
+
+    class Network:
+        def lines(self, _layer, _view, _detail):
+            return np.empty(0), np.empty(0)
+
+        def places_in(self, _view, _rank):
+            return []
+
+    network = Network()
+    reads = []
+    monkeypatch.setattr(
+        ui.traffic_model, "load_roads", lambda directory: (reads.append(directory), network)[1]
+    )
+    model = TrafficModel(HANOVER, tmp_path)
+    model.now = lambda: NOW
+    tab = TrafficTab(model)
+    assert reads == []
+    tab.render()
+    assert reads == [tmp_path]
+    assert tab._road_map.network is network
+    tab.deleteLater()
 
 
 def test_flow_profile(tab):
